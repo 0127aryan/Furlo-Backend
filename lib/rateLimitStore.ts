@@ -47,6 +47,24 @@ function mapRow(row: RpcRow): ConsumeRateLimitResult {
   };
 }
 
+const HTML_ERROR = /^\s*(<!doctype\s+html|<html[\s>])/i;
+
+/** Cloudflare/Supabase gateway failures arrive as an HTML page in error.message. */
+export function summarizeSupabaseError(message: unknown): string {
+  const text = (typeof message === "string" ? message : String(message ?? "unknown error")).trim();
+  if (!HTML_ERROR.test(text)) {
+    return text.length > 400 ? `${text.slice(0, 400)}…` : text;
+  }
+
+  const title = text.match(/<title>\s*([^<]+?)\s*<\/title>/i)?.[1]?.replace(/\s+/g, " ");
+  if (title) return title;
+
+  const code = text.match(/error code\s+(\d{3})/i)?.[1];
+  if (code) return `Supabase gateway error ${code}`;
+
+  return "Supabase returned an HTML error page";
+}
+
 export async function consumeRateLimitBucket(params: {
   key: string;
   capacity: number;
@@ -73,7 +91,10 @@ export async function consumeRateLimitBucket(params: {
   });
 
   if (error) {
-    console.error("[rate-limit] consume_rate_limit_bucket RPC error:", error.message);
+    console.error(
+      "[rate-limit] consume_rate_limit_bucket RPC error:",
+      summarizeSupabaseError(error.message),
+    );
     return null;
   }
 
@@ -127,6 +148,9 @@ export async function resetAuthEmailStrikes(email: string): Promise<void> {
     p_key: `auth:email:${normalized}`,
   });
   if (error) {
-    console.warn("[rate-limit] reset_rate_limit_strikes failed:", error.message);
+    console.warn(
+      "[rate-limit] reset_rate_limit_strikes failed:",
+      summarizeSupabaseError(error.message),
+    );
   }
 }

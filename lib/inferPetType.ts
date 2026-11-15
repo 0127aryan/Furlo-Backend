@@ -76,7 +76,7 @@ const BREEDS_BY_PET_TYPE: Record<string, string[]> = {
 
 const KEYWORD_TYPES: Array<[RegExp, string]> = [
   [/\b(cat|kitten|feline|persian|siamese|maine coon|bengal|ragdoll|sphynx)\b/i, "cats"],
-  [/\b(rabbit|bunny|lop)\b/i, "rabbits"],
+  [/\b(rabbit|bunny|lop|netherland|netherlands)\b/i, "rabbits"],
   [/\b(bird|parrot|cockatiel|budgie|macaw|finch|canary)\b/i, "birds"],
   [/\b(hamster|rodent)\b/i, "hamsters"],
   [/\b(dog|puppy|retriever|shepherd|terrier|bulldog|poodle|husky)\b/i, "dogs"],

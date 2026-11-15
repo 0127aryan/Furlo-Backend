@@ -849,6 +849,145 @@ router.post("/logout", async (req: Request, res: Response): Promise<void> => {
   }
 });
 
+export function storageObjectPath(url: string | null | undefined): string | null {
+  if (!url || url.startsWith("data:")) return null;
+  const marker = "/pet-profiles/";
+  const index = url.indexOf(marker);
+  if (index === -1) return null;
+  let path = url.slice(index + marker.length).split("?")[0] || "";
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    return null;
+  }
+  if (!path || path.includes("..")) return null;
+  return path;
+}
+
+export function chunkList<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+/**
+ * DELETE /auth/account
+ * Permanently delete the signed-in user. Related rows cascade from auth.users.
+ */
+router.delete("/account", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const session = await resolveSessionUser(req, res);
+    if (!session?.user) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    const userId = session.user.id;
+    const email = session.user.email?.trim().toLowerCase();
+    const supabase = createClient(supabaseUrl!, supabaseServiceKey!, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+
+    const { data: pets, error: petsError } = await supabase
+      .from("pets")
+      .select("id, profile_image_url, cover_image_url")
+      .eq("owner_id", userId);
+
+    if (petsError) {
+      console.error("[auth] Delete account pets error:", petsError.message);
+      res.status(500).json({ error: "Could not delete account." });
+      return;
+    }
+
+    const paths = new Set<string>();
+    const petIds: string[] = [];
+    for (const pet of pets || []) {
+      petIds.push(pet.id);
+      const profilePath = storageObjectPath(pet.profile_image_url);
+      const coverPath = storageObjectPath(pet.cover_image_url);
+      if (profilePath) paths.add(profilePath);
+      if (coverPath) paths.add(coverPath);
+    }
+
+    const postIds: string[] = [];
+    for (const ids of chunkList(petIds, 100)) {
+      let from = 0;
+      for (;;) {
+        const { data: posts, error: postsError } = await supabase
+          .from("posts")
+          .select("id")
+          .in("pet_id", ids)
+          .range(from, from + 499);
+        if (postsError) {
+          console.error("[auth] Delete account posts error:", postsError.message);
+          res.status(500).json({ error: "Could not delete account." });
+          return;
+        }
+        for (const post of posts || []) postIds.push(post.id);
+        if (!posts || posts.length < 500) break;
+        from += 500;
+      }
+    }
+
+    for (const ids of chunkList(postIds, 100)) {
+      let from = 0;
+      for (;;) {
+        const { data: media, error: mediaError } = await supabase
+          .from("post_media")
+          .select("media_url")
+          .in("post_id", ids)
+          .range(from, from + 499);
+        if (mediaError) {
+          console.error("[auth] Delete account media error:", mediaError.message);
+          res.status(500).json({ error: "Could not delete account." });
+          return;
+        }
+        for (const row of media || []) {
+          const mediaPath = storageObjectPath(row.media_url);
+          if (mediaPath) paths.add(mediaPath);
+        }
+        if (!media || media.length < 500) break;
+        from += 500;
+      }
+    }
+
+    const { error: deleteError } = await supabase.auth.admin.deleteUser(userId);
+    if (deleteError) {
+      console.error("[auth] deleteUser error:", deleteError.message);
+      res.status(500).json({ error: "Could not delete account." });
+      return;
+    }
+
+    const bucketKeys = [`user:${userId}`];
+    if (email) bucketKeys.push(`auth:email:${email}`);
+    const { error: rateLimitError } = await supabase
+      .from("rate_limit_buckets")
+      .delete()
+      .in("bucket_key", bucketKeys);
+    if (rateLimitError) {
+      console.warn("[auth] Delete account rate-limit cleanup:", rateLimitError.message);
+    }
+
+    const pathList = [...paths];
+    for (const batch of chunkList(pathList, 100)) {
+      const { error: storageError } = await supabase.storage
+        .from("pet-profiles")
+        .remove(batch);
+      if (storageError) {
+        console.warn("[auth] Delete account storage cleanup:", storageError.message);
+      }
+    }
+
+    clearSessionCookies(res);
+    res.status(200).json({ success: true });
+  } catch (err) {
+    console.error("[auth] Delete account error:", err);
+    res.status(500).json({ error: "Internal server error during account deletion." });
+  }
+});
+
 /**
  * GET /auth/me
  * Check auth session and fetch profile/pet details (with automatic refresh)

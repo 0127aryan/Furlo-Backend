@@ -23,12 +23,26 @@ function getRealtimeClient(): SupabaseClient | null {
   return client
 }
 
+function sanitizeBroadcastPayload(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value.startsWith('data:') ? null : value
+  }
+  if (Array.isArray(value)) return value.map(sanitizeBroadcastPayload)
+  if (!value || typeof value !== 'object') return value
+  const out: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    out[key] = sanitizeBroadcastPayload(item)
+  }
+  return out
+}
+
 async function sendBroadcast(channel: RealtimeChannel, event: string, payload: unknown): Promise<void> {
+  const safePayload = sanitizeBroadcastPayload(payload ?? {})
   const chan = channel as any
   if (typeof chan.httpSend === 'function') {
-    await chan.httpSend(event, payload ?? {})
+    await chan.httpSend(event, safePayload)
   } else {
-    await channel.send({ type: 'broadcast', event, payload })
+    await channel.send({ type: 'broadcast', event, payload: safePayload })
   }
 }
 
@@ -38,6 +52,7 @@ function getChannel(): Promise<RealtimeChannel> {
   channelReady = new Promise((resolve, reject) => {
     const supabase = getRealtimeClient()
     if (!supabase) {
+      channelReady = null
       reject(new Error('Supabase is not configured'))
       return
     }
@@ -46,14 +61,30 @@ function getChannel(): Promise<RealtimeChannel> {
       config: { broadcast: { ack: false, self: false } },
     })
 
+    let settled = false
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn()
+    }
+    const timer = setTimeout(() => {
+      finish(() => {
+        channelReady = null
+        reject(new Error('Realtime subscribe timed out'))
+      })
+    }, 8000)
+
     channel.subscribe((status) => {
       if (status === 'SUBSCRIBED') {
-        resolve(channel)
+        finish(() => resolve(channel))
         return
       }
       if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-        channelReady = null
-        reject(new Error(`Realtime ${status}`))
+        finish(() => {
+          channelReady = null
+          reject(new Error(`Realtime ${status}`))
+        })
       }
     })
   })

@@ -529,12 +529,12 @@ router.post("/create", async (req: Request, res: Response): Promise<void> => {
         ),
     };
 
-    await broadcastNewPost(createdPost).catch((err) => {
-      console.error("[posts] Live post broadcast failed:", err);
-    });
-
     res.status(201).json({
       post: createdPost,
+    });
+
+    void broadcastNewPost(createdPost).catch((err) => {
+      console.error("[posts] Live post broadcast failed:", err);
     });
   } catch (err) {
     console.error("[posts] Create error:", err);

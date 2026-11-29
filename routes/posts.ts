@@ -37,6 +37,24 @@ function getAccessToken(req: Request): string | null {
   return null;
 }
 
+async function resolveAuthenticatedUserId(
+  req: Request,
+  supabase: any,
+): Promise<string | null> {
+  const accessToken = getAccessToken(req);
+  if (!accessToken) return null;
+  try {
+    const {
+      data: { user },
+      error,
+    } = await supabase.auth.getUser(accessToken);
+    if (error || !user?.id) return null;
+    return user.id;
+  } catch {
+    return null;
+  }
+}
+
 function tallyByPostId(
   rows: { post_id: string }[] | null,
 ): Map<string, number> {
@@ -199,7 +217,7 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
     }
 
     const postIds = (posts || []).map((post) => post.id);
-    const [likeRows, commentRows, myLikes] = await Promise.all([
+    const [likeRows, commentRows, myLikes, mySaves] = await Promise.all([
       postIds.length
         ? supabase.from("likes").select("post_id").in("post_id", postIds)
         : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
@@ -210,8 +228,19 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
             .eq("status", "active")
             .in("post_id", postIds)
         : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
-      activePetId
-        ? supabase.from("likes").select("post_id").eq("pet_id", activePetId)
+      activePetId && postIds.length
+        ? supabase
+            .from("likes")
+            .select("post_id")
+            .eq("pet_id", activePetId)
+            .in("post_id", postIds)
+        : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
+      postIds.length
+        ? supabase
+            .from("saved_posts")
+            .select("post_id")
+            .eq("user_id", user.id)
+            .in("post_id", postIds)
         : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
     ]);
 
@@ -222,6 +251,9 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
     const likedPostIds = new Set(
       ((myLikes as any).data || []).map((row: { post_id: string }) => row.post_id),
     );
+    const savedPostIds = new Set(
+      ((mySaves as any).data || []).map((row: { post_id: string }) => row.post_id),
+    );
 
     const formattedPosts = posts?.map((post) => ({
       ...post,
@@ -231,6 +263,7 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
         ? commentCounts.get(post.id) || 0
         : post.comment_count,
       hasLiked: likedPostIds.has(post.id),
+      hasSaved: savedPostIds.has(post.id),
       media:
         post.post_media?.sort((a, b) => a.display_order - b.display_order) ||
         [],
@@ -243,6 +276,176 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
   } catch (err) {
     console.error("[posts] Feed error:", err);
     res.status(500).json({ error: "Failed to fetch feed" });
+  }
+});
+
+/**
+ * GET /posts/saved
+ * Paginated list of saved barks/questions for the authenticated user
+ */
+router.get("/saved", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const accessToken = getAccessToken(req);
+    if (!accessToken) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser(accessToken);
+
+    if (authError || !user) {
+      res.status(401).json({ error: "Invalid session" });
+      return;
+    }
+
+    const activePetId = String(req.query.petId || "").trim();
+    const { page, limit, offset } = parsePagination(req.query);
+
+    const { data: savedRows, error, count } = await supabase
+      .from("saved_posts")
+      .select(
+        `
+        id,
+        created_at,
+        post_id,
+        posts:post_id!inner (
+          id,
+          caption,
+          post_type,
+          topic_category,
+          is_solved,
+          accepted_answer_id,
+          location_city,
+          like_count,
+          comment_count,
+          status,
+          created_at,
+          pets:pet_id (
+            id,
+            name,
+            username,
+            breed,
+            city,
+            profile_image_url,
+            is_verified,
+            is_founding_pet
+          ),
+          communities:community_id (
+            id,
+            name,
+            slug
+          ),
+          post_media (
+            id,
+            media_url,
+            display_order
+          )
+        )
+      `,
+        { count: "exact" },
+      )
+      .eq("user_id", user.id)
+      .eq("posts.status", "active")
+      .order("created_at", { ascending: false })
+      .range(offset, offset + limit - 1);
+
+    if (error) {
+      console.error("[posts] Saved posts query error:", error.message);
+      res.status(500).json({ error: error.message });
+      return;
+    }
+
+    const rawPosts = (savedRows || [])
+      .map((row: any) => (Array.isArray(row.posts) ? row.posts[0] : row.posts))
+      .filter(Boolean);
+
+    const postIds = rawPosts.map((p: any) => p.id);
+    const acceptedAnswerIds = rawPosts
+      .map((p: any) => p.accepted_answer_id)
+      .filter(Boolean);
+
+    const [likeRows, commentRows, myLikes, acceptedAnswerRows] = await Promise.all([
+      postIds.length
+        ? supabase.from("likes").select("post_id").in("post_id", postIds)
+        : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
+      postIds.length
+        ? supabase
+            .from("comments")
+            .select("post_id")
+            .eq("status", "active")
+            .in("post_id", postIds)
+        : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
+      activePetId && postIds.length
+        ? supabase
+            .from("likes")
+            .select("post_id")
+            .eq("pet_id", activePetId)
+            .in("post_id", postIds)
+        : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
+      acceptedAnswerIds.length
+        ? supabase
+            .from("comments")
+            .select(
+              `
+              id,
+              content,
+              created_at,
+              pets:pet_id (
+                id,
+                name,
+                username,
+                profile_image_url,
+                is_verified,
+                is_founding_pet
+              )
+            `,
+            )
+            .in("id", acceptedAnswerIds)
+        : Promise.resolve({ data: [] as any[], error: null }),
+    ]);
+
+    const likeCounts = (likeRows as any).error ? null : tallyByPostId((likeRows as any).data);
+    const commentCounts = (commentRows as any).error
+      ? null
+      : tallyByPostId((commentRows as any).data);
+    const likedPostIds = new Set(
+      ((myLikes as any).data || []).map((row: { post_id: string }) => row.post_id),
+    );
+    const acceptedAnswersMap = new Map<string, any>();
+    for (const answer of (acceptedAnswerRows as any).data || []) {
+      acceptedAnswersMap.set(answer.id, answer);
+    }
+
+    const formattedPosts = rawPosts.map((post: any) => ({
+      ...post,
+      pets: attachPetType(post.pets as { breed?: string; pet_type?: string }),
+      like_count: likeCounts ? likeCounts.get(post.id) || 0 : post.like_count,
+      comment_count: commentCounts
+        ? commentCounts.get(post.id) || 0
+        : post.comment_count,
+      hasLiked: likedPostIds.has(post.id),
+      hasSaved: true,
+      accepted_answer: post.accepted_answer_id
+        ? acceptedAnswersMap.get(post.accepted_answer_id) || null
+        : null,
+      media:
+        post.post_media?.sort(
+          (a: { display_order: number }, b: { display_order: number }) =>
+            a.display_order - b.display_order,
+        ) || [],
+    }));
+
+    res.status(200).json({
+      posts: formattedPosts,
+      ...paginationMeta(page, limit, count || 0),
+    });
+  } catch (err) {
+    console.error("[posts] Saved posts error:", err);
+    res.status(500).json({ error: "Failed to fetch saved posts" });
   }
 });
 
@@ -515,6 +718,7 @@ router.post("/create", async (req: Request, res: Response): Promise<void> => {
       ...newPost,
       pets: attachPetType(newPost.pets as { breed?: string; pet_type?: string }),
       hasLiked: false,
+      hasSaved: false,
       media: insertedMedia
         .filter(
           (item: { media_url?: string }) =>
@@ -635,6 +839,104 @@ router.post("/:id/like", async (req: Request, res: Response): Promise<void> => {
   } catch (err) {
     console.error("[posts] Like error:", err);
     res.status(500).json({ error: "Failed to update like status" });
+  }
+});
+
+/**
+ * POST /posts/:id/save
+ * Save (bookmark) a post for the authenticated user (idempotent)
+ */
+router.post("/:id/save", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const accessToken = getAccessToken(req);
+    if (!accessToken) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    const postId = String(req.params.id);
+    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser(accessToken);
+
+    if (authError || !user) {
+      res.status(401).json({ error: "Invalid session" });
+      return;
+    }
+
+    const { data: targetPost } = await supabase
+      .from("posts")
+      .select("id, status")
+      .eq("id", postId)
+      .maybeSingle();
+
+    if (!targetPost || targetPost.status !== "active") {
+      res.status(404).json({ error: "Post not found" });
+      return;
+    }
+
+    const { error: saveError } = await supabase
+      .from("saved_posts")
+      .upsert(
+        { user_id: user.id, post_id: postId },
+        { onConflict: "user_id,post_id", ignoreDuplicates: true },
+      );
+
+    if (saveError) {
+      console.error("[posts] Save post error:", saveError.message);
+      res.status(500).json({ error: "Failed to save post" });
+      return;
+    }
+
+    res.status(200).json({ hasSaved: true });
+  } catch (err) {
+    console.error("[posts] Save post exception:", err);
+    res.status(500).json({ error: "Failed to save post" });
+  }
+});
+
+/**
+ * DELETE /posts/:id/save
+ * Unsave a post for the authenticated user (idempotent)
+ */
+router.delete("/:id/save", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const accessToken = getAccessToken(req);
+    if (!accessToken) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    const postId = String(req.params.id);
+    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser(accessToken);
+
+    if (authError || !user) {
+      res.status(401).json({ error: "Invalid session" });
+      return;
+    }
+
+    const { error: unsaveError } = await supabase
+      .from("saved_posts")
+      .delete()
+      .eq("user_id", user.id)
+      .eq("post_id", postId);
+
+    if (unsaveError) {
+      console.error("[posts] Unsave post error:", unsaveError.message);
+      res.status(500).json({ error: "Failed to unsave post" });
+      return;
+    }
+
+    res.status(200).json({ hasSaved: false });
+  } catch (err) {
+    console.error("[posts] Unsave post exception:", err);
+    res.status(500).json({ error: "Failed to unsave post" });
   }
 });
 
@@ -910,6 +1212,13 @@ router.delete("/:id", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    // Clean up saved_posts entries for soft/hard deleted post
+    try {
+      await supabase.from("saved_posts").delete().eq("post_id", postId);
+    } catch {
+      // Ignored if table not yet migrated
+    }
+
     // Soft delete post by setting status to 'deleted'
     await (supabase.from("posts") as any)
       .update({ status: "deleted" })
@@ -1038,20 +1347,39 @@ router.get("/qa/questions", async (req: Request, res: Response): Promise<void> =
       }
     }
 
+    const viewerUserId = await resolveAuthenticatedUserId(req, supabase);
     let likedPostIds = new Set<string>();
-    if (petId && postIds.length > 0) {
-      const { data: myLikes } = await supabase
-        .from("likes")
-        .select("post_id")
-        .eq("pet_id", petId)
-        .in("post_id", postIds);
-      (myLikes || []).forEach((row) => likedPostIds.add(row.post_id));
+    let savedPostIds = new Set<string>();
+    if (postIds.length > 0) {
+      const [myLikes, mySaves] = await Promise.all([
+        petId
+          ? supabase
+              .from("likes")
+              .select("post_id")
+              .eq("pet_id", petId)
+              .in("post_id", postIds)
+          : Promise.resolve({ data: [] as { post_id: string }[] }),
+        viewerUserId
+          ? supabase
+              .from("saved_posts")
+              .select("post_id")
+              .eq("user_id", viewerUserId)
+              .in("post_id", postIds)
+          : Promise.resolve({ data: [] as { post_id: string }[] }),
+      ]);
+      ((myLikes as any).data || []).forEach((row: { post_id: string }) =>
+        likedPostIds.add(row.post_id),
+      );
+      ((mySaves as any).data || []).forEach((row: { post_id: string }) =>
+        savedPostIds.add(row.post_id),
+      );
     }
 
     const formattedQuestions = (questions || []).map((q) => ({
       ...q,
       pets: attachPetType(q.pets as any),
       hasLiked: likedPostIds.has(q.id),
+      hasSaved: savedPostIds.has(q.id),
       accepted_answer: q.accepted_answer_id ? acceptedAnswersMap.get(q.accepted_answer_id) || null : null,
       media: q.post_media?.sort((a, b) => a.display_order - b.display_order) || [],
     }));
@@ -1224,16 +1552,27 @@ router.get("/single/:id", async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    let hasLiked = false;
-    if (activePetId) {
-      const { data: like } = await supabase
-        .from("likes")
-        .select("id")
-        .eq("post_id", postId)
-        .eq("pet_id", activePetId)
-        .single();
-      hasLiked = Boolean(like);
-    }
+    const viewerUserId = await resolveAuthenticatedUserId(req, supabase);
+    const [likeRes, saveRes] = await Promise.all([
+      activePetId
+        ? supabase
+            .from("likes")
+            .select("id")
+            .eq("post_id", postId)
+            .eq("pet_id", activePetId)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      viewerUserId
+        ? supabase
+            .from("saved_posts")
+            .select("id")
+            .eq("post_id", postId)
+            .eq("user_id", viewerUserId)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+    ]);
+    const hasLiked = Boolean((likeRes as any)?.data);
+    const hasSaved = Boolean((saveRes as any)?.data);
 
     let acceptedAnswer = null;
     if (post.accepted_answer_id) {
@@ -1264,6 +1603,7 @@ router.get("/single/:id", async (req: Request, res: Response): Promise<void> => 
       ...post,
       pets: attachPetType(post.pets as any),
       hasLiked,
+      hasSaved,
       accepted_answer: acceptedAnswer,
       media: post.post_media?.sort((a, b) => a.display_order - b.display_order) || [],
     };

@@ -1224,6 +1224,11 @@ router.post("/reports/:id/action", async (req: Request, res: Response): Promise<
     if (action === "remove_content" && targetId) {
       if (targetType === "post") {
         await supabase.from("posts").update({ status: "removed_by_admin" }).eq("id", targetId);
+        try {
+          await supabase.from("saved_posts").delete().eq("post_id", targetId);
+        } catch {
+          // Ignored if table not yet migrated
+        }
       } else if (targetType === "comment") {
         await supabase.from("comments").update({ status: "removed_by_admin" }).eq("id", targetId);
       } else if (targetType === "pet") {

@@ -1229,6 +1229,11 @@ router.post("/reports/:id/action", async (req: Request, res: Response): Promise<
         } catch {
           // Ignored if table not yet migrated
         }
+        try {
+          await supabase.from("post_hashtags").delete().eq("post_id", targetId);
+        } catch {
+          // Ignored if table not yet migrated
+        }
       } else if (targetType === "comment") {
         await supabase.from("comments").update({ status: "removed_by_admin" }).eq("id", targetId);
       } else if (targetType === "pet") {

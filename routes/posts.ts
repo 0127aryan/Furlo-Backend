@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import { z } from "zod";
 import { broadcastFeedCounts, broadcastNewPost, broadcastModerationReport } from "../lib/feedBroadcast.js";
 import { attachPetType } from "../lib/inferPetType.js";
+import { normalizeHashtagParam, syncPostHashtags } from "../lib/hashtags.js";
 import { paginationMeta, parsePagination } from "../lib/pagination.js";
 import { createNotificationHelper } from "./notifications.js";
 
@@ -156,12 +157,89 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
     const activePetId = req.query.petId as string;
     const communityId = String(req.query.communityId || "").trim();
     const authorPetId = String(req.query.authorPetId || "").trim();
+    const rawHashtag = req.query.hashtag;
+    const hasHashtagParam =
+      rawHashtag !== undefined && String(rawHashtag).trim().length > 0;
+    const normalizedHashtag = hasHashtagParam
+      ? normalizeHashtagParam(rawHashtag)
+      : null;
     const { page, limit, offset } = parsePagination(req.query);
 
-    let feedQuery = supabase
-      .from("posts")
-      .select(
-        `
+    let hashtagFilterId: string | null = null;
+    if (hasHashtagParam) {
+      if (!normalizedHashtag) {
+        res.status(200).json({
+          posts: [],
+          ...paginationMeta(page, limit, 0),
+        });
+        return;
+      }
+
+      const { data: hashtagRow } = await supabase
+        .from("hashtags")
+        .select("id")
+        .eq("name", normalizedHashtag)
+        .maybeSingle();
+
+      if (!hashtagRow?.id) {
+        res.status(200).json({
+          posts: [],
+          ...paginationMeta(page, limit, 0),
+        });
+        return;
+      }
+
+      hashtagFilterId = hashtagRow.id;
+    }
+
+    let feedQuery: any = hashtagFilterId
+      ? supabase
+          .from("posts")
+          .select(
+            `
+        id,
+        caption,
+        post_type,
+        topic_category,
+        is_solved,
+        accepted_answer_id,
+        location_city,
+        like_count,
+        comment_count,
+        status,
+        created_at,
+        pets:pet_id (
+          id,
+          name,
+          username,
+          breed,
+          city,
+          profile_image_url,
+          is_verified,
+          is_founding_pet
+        ),
+        communities:community_id (
+          id,
+          name,
+          slug
+        ),
+        post_media (
+          id,
+          media_url,
+          display_order
+        ),
+        post_hashtags!inner (
+          hashtag_id
+        )
+      `,
+            { count: "exact" },
+          )
+          .eq("status", "active")
+          .eq("post_hashtags.hashtag_id", hashtagFilterId)
+      : supabase
+          .from("posts")
+          .select(
+            `
         id,
         caption,
         post_type,
@@ -194,9 +272,9 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
           display_order
         )
       `,
-        { count: "exact" },
-      )
-      .eq("status", "active");
+            { count: "exact" },
+          )
+          .eq("status", "active");
 
     if (communityId) {
       feedQuery = feedQuery.eq("community_id", communityId);
@@ -216,7 +294,7 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const postIds = (posts || []).map((post) => post.id);
+    const postIds = (posts || []).map((post: { id: string }) => post.id);
     const [likeRows, commentRows, myLikes, mySaves] = await Promise.all([
       postIds.length
         ? supabase.from("likes").select("post_id").in("post_id", postIds)
@@ -255,7 +333,7 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
       ((mySaves as any).data || []).map((row: { post_id: string }) => row.post_id),
     );
 
-    const formattedPosts = posts?.map((post) => ({
+    const formattedPosts = (posts as any[] | null)?.map(({ post_hashtags: _ph, ...post }) => ({
       ...post,
       pets: attachPetType(post.pets as { breed?: string; pet_type?: string }),
       like_count: likeCounts ? likeCounts.get(post.id) || 0 : post.like_count,
@@ -265,8 +343,10 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
       hasLiked: likedPostIds.has(post.id),
       hasSaved: savedPostIds.has(post.id),
       media:
-        post.post_media?.sort((a, b) => a.display_order - b.display_order) ||
-        [],
+        post.post_media?.sort(
+          (a: { display_order: number }, b: { display_order: number }) =>
+            a.display_order - b.display_order,
+        ) || [],
     }));
 
     res.status(200).json({
@@ -521,14 +601,21 @@ router.get(
  */
 router.get(
   "/trending-hashtags",
-  async (_req: Request, res: Response): Promise<void> => {
+  async (req: Request, res: Response): Promise<void> => {
     try {
+      const requestedLimit = Number(req.query.limit);
+      const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.min(Math.floor(requestedLimit), 20)
+        : 8;
+
       const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
       const { data: hashtags, error } = await supabase
         .from("hashtags")
         .select("name, usage_count")
+        .gt("usage_count", 0)
         .order("usage_count", { ascending: false })
-        .limit(8);
+        .order("created_at", { ascending: false })
+        .limit(limit);
 
       if (error) {
         res.status(200).json([]);
@@ -653,6 +740,13 @@ router.post("/create", async (req: Request, res: Response): Promise<void> => {
       console.error("[posts] Create post error:", postError?.message);
       res.status(500).json({ error: "Failed to create post" });
       return;
+    }
+
+    // Extract and sync hashtags in caption
+    try {
+      await syncPostHashtags(supabase, newPost.id, caption);
+    } catch (err) {
+      console.error("[posts] Failed to sync post hashtags:", err);
     }
 
     // Handle media uploads if provided
@@ -1212,9 +1306,14 @@ router.delete("/:id", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // Clean up saved_posts entries for soft/hard deleted post
+    // Clean up saved_posts and post_hashtags entries for soft/hard deleted post
     try {
       await supabase.from("saved_posts").delete().eq("post_id", postId);
+    } catch {
+      // Ignored if table not yet migrated
+    }
+    try {
+      await supabase.from("post_hashtags").delete().eq("post_id", postId);
     } catch {
       // Ignored if table not yet migrated
     }

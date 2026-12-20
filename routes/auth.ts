@@ -6,6 +6,8 @@ import { broadcastFollow, broadcastWag } from "../lib/feedBroadcast.js";
 import { attachPetType, inferPetTypeFromBreed } from "../lib/inferPetType.js";
 import { createNotificationHelper } from "./notifications.js";
 import { resetAuthRateLimitAfterSuccess } from "../lib/authRateLimitReset.js";
+import { getSupabaseAdmin } from "../lib/supabaseAdmin.js";
+import { verifySupabaseAccessToken } from "../lib/supabaseJwt.js";
 
 const router = Router();
 
@@ -124,6 +126,19 @@ const verifyEmailOtpSchema = z.object({
     .optional(),
 });
 
+const forgotPasswordSchema = z.object({
+  email: z.string().email("Invalid email address"),
+});
+
+const recoverSessionSchema = z.object({
+  token_hash: z.string().min(1, "Reset link is missing or invalid."),
+  type: z.literal("recovery"),
+});
+
+const resetPasswordSchema = z.object({
+  password: z.string().min(6, "Password must be at least 6 characters"),
+});
+
 const oauthExchangeSchema = z.object({
   code: z.string().min(1, "Authorization code is required"),
   state: z.string().min(1, "OAuth state is required"),
@@ -217,9 +232,12 @@ async function resolveSessionUser(
   res: Response,
 ): Promise<{ user: { id: string; email?: string; email_confirmed_at?: string } } | null> {
   const refreshToken = getCookie(req, "furlo_refresh");
-  const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+  const supabase = getSupabaseAdmin();
 
   for (const accessToken of listAccessTokens(req)) {
+    const verified = await verifySupabaseAccessToken(accessToken);
+    if (verified?.sub) return { user: { id: verified.sub } };
+
     const {
       data: { user },
       error,
@@ -419,12 +437,24 @@ async function sendEmailVerificationOtp(
  * Helper to fetch public user details and active pet profile
  */
 async function fetchUserContext(supabase: any, userId: string) {
-  // Fetch public user record
-  let { data: userRecord, error: userError } = await supabase
-    .from("users")
-    .select("id, email, is_admin, status, role")
-    .eq("id", userId)
-    .maybeSingle();
+  const [userResult, petResult] = await Promise.all([
+    supabase
+      .from("users")
+      .select("id, email, is_admin, status, role")
+      .eq("id", userId)
+      .maybeSingle(),
+    supabase
+      .from("pets")
+      .select(
+        "id, owner_id, username, name, profile_image_url, breed, city, personality_tags, gender, bio, date_of_birth, is_verified, is_founding_pet",
+      )
+      .eq("owner_id", userId)
+      .eq("status", "active")
+      .limit(1),
+  ]);
+
+  let userRecord = userResult.data;
+  const userError = userResult.error;
 
   if (!userRecord) {
     try {
@@ -462,15 +492,7 @@ async function fetchUserContext(supabase: any, userId: string) {
     userRecord.email === "aryan@furlo.com"
   );
 
-  // Fetch active pet profile (primary actor)
-  const { data: activePet, error: petError } = await supabase
-    .from("pets")
-    .select(
-      "id, owner_id, username, name, profile_image_url, breed, city, personality_tags, gender, bio, date_of_birth, is_verified, is_founding_pet",
-    )
-    .eq("owner_id", userId)
-    .eq("status", "active")
-    .limit(1);
+  const activePet = petResult.data;
 
   return {
     user: userRecord,
@@ -761,6 +783,158 @@ router.post("/login", async (req: Request, res: Response): Promise<void> => {
   }
 });
 
+const FORGOT_PASSWORD_GENERIC_MESSAGE =
+  "If an account exists, we sent a reset link.";
+
+/**
+ * POST /auth/forgot-password
+ * Send a password recovery email. Always returns a generic success message.
+ */
+router.post("/forgot-password", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const parsed = forgotPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0].message });
+      return;
+    }
+
+    const { email } = parsed.data;
+    const anon = createAnonClient();
+    if (!anon) {
+      res.status(503).json({
+        error: "Password reset is not configured (SUPABASE_ANON_KEY).",
+      });
+      return;
+    }
+
+    const redirectTo = `${getFrontendUrl(req)}/reset-password`;
+    const { error } = await anon.auth.resetPasswordForEmail(email, {
+      redirectTo,
+    });
+
+    if (error) {
+      console.error("[auth] Forgot password error:", error.message);
+      const status = error.status && error.status >= 400 ? error.status : 502;
+      if (status === 429) {
+        res.status(429).json({
+          error: error.message || "Too many reset requests. Please wait and try again.",
+        });
+        return;
+      }
+      res.status(status === 400 ? 400 : 502).json({
+        error: "Could not send a reset link. Please try again.",
+      });
+      return;
+    }
+
+    res.status(200).json({ message: FORGOT_PASSWORD_GENERIC_MESSAGE });
+  } catch (err) {
+    console.error("[auth] Forgot password error:", err);
+    res.status(500).json({ error: "Internal server error sending reset email." });
+  }
+});
+
+/**
+ * POST /auth/recover-session
+ * Exchange a recovery token_hash from the reset email for a short-lived session.
+ */
+router.post("/recover-session", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const parsed = recoverSessionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0].message });
+      return;
+    }
+
+    const { token_hash } = parsed.data;
+    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const { data, error } = await supabase.auth.verifyOtp({
+      token_hash,
+      type: "recovery",
+    });
+
+    if (error || !data.session) {
+      res.status(400).json({
+        error: error?.message || "This reset link is invalid or has expired.",
+      });
+      return;
+    }
+
+    const { access_token, refresh_token, user } = data.session;
+    const context = await fetchUserContext(supabase, user.id);
+    if (context?.user?.status && context.user.status !== "active") {
+      res.status(403).json({
+        error:
+          accountBlockMessage(context.user.status) ||
+          "This account has been suspended.",
+      });
+      return;
+    }
+
+    setSessionCookies(res, access_token, refresh_token);
+
+    res.status(200).json({
+      message: "Recovery session established.",
+      session: {
+        access_token,
+        refresh_token,
+      },
+    });
+  } catch (err) {
+    console.error("[auth] Recover session error:", err);
+    res.status(500).json({ error: "Internal server error verifying reset link." });
+  }
+});
+
+/**
+ * POST /auth/reset-password
+ * Set a new password using the recovery session, then clear cookies so the user signs in.
+ */
+router.post("/reset-password", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const parsed = resetPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0].message });
+      return;
+    }
+
+    const sessionUser = await resolveSessionUser(req, res);
+    if (!sessionUser?.user?.id) {
+      res.status(401).json({
+        error: "This reset session is invalid or has expired. Request a new link.",
+      });
+      return;
+    }
+
+    const supabase = getSupabaseAdmin();
+    const { error } = await supabase.auth.admin.updateUserById(sessionUser.user.id, {
+      password: parsed.data.password,
+    });
+
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    const accessToken = getAccessToken(req);
+    clearSessionCookies(res);
+    if (accessToken) {
+      try {
+        await supabase.auth.admin.signOut(accessToken);
+      } catch (signOutErr) {
+        console.error("[auth] Reset password sign-out error:", signOutErr);
+      }
+    }
+
+    res.status(200).json({
+      message: "Password updated. Sign in with your new Paw-sword.",
+    });
+  } catch (err) {
+    console.error("[auth] Reset password error:", err);
+    res.status(500).json({ error: "Internal server error updating password." });
+  }
+});
+
 /**
  * POST /auth/refresh
  * Refresh session tokens using a refresh token (for mobile & API clients)
@@ -1001,7 +1175,7 @@ router.get("/me", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
     const context = await fetchUserContext(supabase, session.user.id);
     if (!context) {
       res.status(401).json({ error: "Unauthorized. Please log in." });
@@ -1333,6 +1507,15 @@ router.get("/callback", async (req: Request, res: Response): Promise<void> => {
     const token_hash = req.query.token_hash as string;
     const type = req.query.type as string;
     const frontendUrl = process.env.FRONTEND_URL;
+
+    if (type === "recovery") {
+      const resetUrl = new URL(`${frontendUrl}/reset-password`);
+      if (token_hash) resetUrl.searchParams.set("token_hash", token_hash);
+      if (code) resetUrl.searchParams.set("code", code);
+      resetUrl.searchParams.set("type", "recovery");
+      res.redirect(resetUrl.toString());
+      return;
+    }
 
     const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
     let sessionData: any = null;

@@ -239,6 +239,46 @@ describe('rateLimitMiddleware', () => {
       error.mockRestore()
     })
 
+    it('checks email and IP limits for POST /auth/forgot-password', async () => {
+      const req = createMockReq({
+        method: 'POST',
+        baseUrl: '/auth',
+        path: '/forgot-password',
+        body: { email: 'user@example.com' },
+      })
+      const res = createMockRes()
+      const next = vi.fn()
+
+      vi.spyOn(authIdentity, 'getEmailFromAuthBody').mockReturnValue('user@example.com')
+
+      rateLimitMiddleware(req, res, next)
+
+      await vi.waitFor(() => {
+        expect(rateLimitStore.consumeAuthEmailLimit).toHaveBeenCalledWith('user@example.com')
+        expect(rateLimitStore.consumeAuthIpLimit).toHaveBeenCalledWith('127.0.0.1')
+        expect(next).toHaveBeenCalledTimes(1)
+      })
+    })
+
+    it('checks IP limits for POST /auth/reset-password', async () => {
+      const req = createMockReq({
+        method: 'POST',
+        baseUrl: '/auth',
+        path: '/reset-password',
+        body: { password: 'new-password' },
+      })
+      const res = createMockRes()
+      const next = vi.fn()
+
+      rateLimitMiddleware(req, res, next)
+
+      await vi.waitFor(() => {
+        expect(rateLimitStore.consumeAuthEmailLimit).not.toHaveBeenCalled()
+        expect(rateLimitStore.consumeAuthIpLimit).toHaveBeenCalledWith('127.0.0.1')
+        expect(next).toHaveBeenCalledTimes(1)
+      })
+    })
+
     it('does not treat non-sensitive path like /auth/me as auth-sensitive', async () => {
       const req = createMockReq({
         method: 'POST',

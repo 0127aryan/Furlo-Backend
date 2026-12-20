@@ -1,7 +1,10 @@
 import { Router, Request, Response } from "express";
-import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
-import { paginationMeta, parsePagination } from "../lib/pagination.js";
+import { paginationFromRows, paginationMeta, parsePagination } from "../lib/pagination.js";
+import { resolveRequestUserId } from "../lib/requestAuth.js";
+import { getSupabaseAdmin } from "../lib/supabaseAdmin.js";
+import { getTtlCache, setTtlCache } from "../lib/ttlCache.js";
 
 dotenv.config();
 
@@ -16,12 +19,12 @@ const PACK_CATEGORIES = ["local", "breed", "nutrition", "training"] as const;
 type PackCategory = (typeof PACK_CATEGORIES)[number];
 
 const CORE_SELECT =
-  "id, name, slug, description, cover_image_url, member_count, is_active, created_at, status, is_approved, is_verified";
+  "id, name, slug, description, cover_image_url, logo_image_url, member_count, is_active, created_at, status, is_approved, is_verified";
 const FULL_SELECT =
   "id, name, slug, description, cover_image_url, member_count, is_active, created_at, category, city, created_by_pet_id, rules, logo_image_url, status, is_approved, is_verified";
 
 function db(): SupabaseClient {
-  return createClient(supabaseUrl!, supabaseServiceKey!);
+  return getSupabaseAdmin();
 }
 
 function getAccessToken(req: Request): string | null {
@@ -55,28 +58,44 @@ function parsePet(value: unknown) {
   return Array.isArray(value) ? value[0] || null : value;
 }
 
-async function uploadCover(
+async function uploadPackImage(
   supabase: SupabaseClient,
-  coverData: string,
+  imageData: string,
   slug: string,
+  kind: "cover" | "logo" = "cover",
 ): Promise<string> {
-  if (!coverData.startsWith("data:image/")) return coverData;
-  const matches = coverData.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-  if (!matches || matches.length < 3) return coverData;
+  if (!imageData.startsWith("data:image/")) return imageData;
+  const matches = imageData.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+  if (!matches || matches.length < 3) return imageData;
   const mimeType = matches[1];
   const buffer = Buffer.from(matches[2], "base64");
   const extension = mimeType.split("/")[1] || "jpeg";
-  const fileName = `packs/${slug}_${Date.now()}.${extension}`;
+  const fileName =
+    kind === "logo"
+      ? `packs/logo_${slug}_${Date.now()}.${extension}`
+      : `packs/${slug}_${Date.now()}.${extension}`;
   const { error } = await supabase.storage.from("pet-profiles").upload(fileName, buffer, {
     contentType: mimeType,
     upsert: true,
   });
   if (error) {
-    console.warn("[communities] Cover upload fallback:", error.message);
-    return coverData;
+    console.warn(`[communities] ${kind} upload fallback:`, error.message);
+    return imageData;
   }
   const { data } = supabase.storage.from("pet-profiles").getPublicUrl(fileName);
-  return data.publicUrl || coverData;
+  return data.publicUrl || imageData;
+}
+
+async function resolvePackImageUrl(
+  supabase: SupabaseClient,
+  raw: string | undefined,
+  slug: string,
+  kind: "cover" | "logo",
+  fallback: string,
+): Promise<string> {
+  if (!raw) return fallback;
+  if (!raw.startsWith("data:image/")) return raw;
+  return uploadPackImage(supabase, raw, slug, kind);
 }
 
 function ilikeSafe(value: string) {
@@ -128,18 +147,18 @@ async function fetchCommunitiesPage(
   categoryRaw: string,
   offset: number,
   limit: number,
-): Promise<{ data: any[] | null; error: any; count: number | null }> {
+): Promise<{ data: any[] | null; error: any }> {
   const columns = withExtras ? FULL_SELECT : CORE_SELECT;
   const query = applyCommunityFilters(
     supabase
       .from("communities")
-      .select(columns, { count: "exact" })
+      .select(columns)
       .eq("is_active", true)
       .order("member_count", { ascending: false }),
     q,
     categoryRaw,
   );
-  return query.range(offset, offset + limit - 1);
+  return query.range(offset, offset + limit);
 }
 
 function mapCommunity(
@@ -179,15 +198,10 @@ function mapCommunity(
   };
 }
 
-async function requireUser(req: Request, supabase: SupabaseClient) {
-  const accessToken = getAccessToken(req);
-  if (!accessToken) return { error: "Unauthorized" as const, user: null };
-  const {
-    data: { user },
-    error,
-  } = await supabase.auth.getUser(accessToken);
-  if (error || !user) return { error: "Invalid session" as const, user: null };
-  return { error: null, user };
+async function requireUser(req: Request, _supabase: SupabaseClient) {
+  const userId = await resolveRequestUserId(req);
+  if (!userId) return { error: "Unauthorized" as const, user: null };
+  return { error: null, user: { id: userId } };
 }
 
 /**
@@ -196,6 +210,12 @@ async function requireUser(req: Request, supabase: SupabaseClient) {
  */
 router.get("/categories", async (_req: Request, res: Response): Promise<void> => {
   try {
+    const cached = getTtlCache<string[]>("community-categories");
+    if (cached) {
+      res.status(200).json(cached);
+      return;
+    }
+
     const supabase = db();
     let { data, error } = await supabase
       .from("communities")
@@ -238,7 +258,9 @@ router.get("/categories", async (_req: Request, res: Response): Promise<void> =>
     const uniqueApprovedCategories = Array.from(new Set(rawCategories.map(mapCategoryLabel)));
 
     // Return "All Packs" + ONLY categories that belong to approved communities
-    res.status(200).json(["All Packs", ...uniqueApprovedCategories]);
+    const payload = ["All Packs", ...uniqueApprovedCategories];
+    setTtlCache("community-categories", payload, 60_000);
+    res.status(200).json(payload);
   } catch (err) {
     console.error("[communities] Categories fetch error:", err);
     res.status(200).json(["All Packs"]);
@@ -256,7 +278,7 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
     const petId = String(req.query.petId || "").trim();
     const { page, limit, offset } = parsePagination(req.query);
 
-    let { data: rows, error, count } = await fetchCommunitiesPage(
+    let { data: rows, error } = await fetchCommunitiesPage(
       supabase,
       true,
       q,
@@ -268,7 +290,6 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
       const retry = await fetchCommunitiesPage(supabase, false, q, categoryRaw, offset, limit);
       rows = retry.data;
       error = retry.error;
-      count = retry.count;
     }
 
     if (error) {
@@ -276,7 +297,8 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const list = rows || [];
+    const paged = paginationFromRows(rows, page, limit);
+    const list = paged.items;
     const pageIds = list.map((row) => String(row.id));
 
     const joinedIds = new Set<string>();
@@ -289,34 +311,20 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
       for (const row of memberships || []) joinedIds.add(row.community_id);
     }
 
-    const memberCountMap: Record<string, number> = {};
-    if (pageIds.length > 0) {
-      const { data: countRows } = await supabase
-        .from("community_members")
-        .select("community_id")
-        .in("community_id", pageIds);
-
-      for (const row of countRows || []) {
-        const cId = String(row.community_id);
-        memberCountMap[cId] = (memberCountMap[cId] || 0) + 1;
-      }
-    }
-
     const formatted = list.map((row, index) => {
       const cId = String(row.id);
-      const liveCount = memberCountMap[cId] !== undefined ? memberCountMap[cId] : (row.member_count ?? 0);
-      return mapCommunity(
-        { ...row, member_count: liveCount } as Record<string, unknown>,
-        {
-          joined: joinedIds.has(cId),
-          trending: page === 1 && index < 5,
-        },
-      );
+      return mapCommunity(row as Record<string, unknown>, {
+        joined: joinedIds.has(cId),
+        trending: page === 1 && index < 5,
+      });
     });
 
     res.status(200).json({
       communities: formatted,
-      ...paginationMeta(page, limit, count || 0),
+      page: paged.page,
+      limit: paged.limit,
+      totalCount: paged.totalCount,
+      hasMore: paged.hasMore,
     });
   } catch (err) {
     console.error("[communities] List error:", err);
@@ -347,7 +355,7 @@ router.get("/mine", async (req: Request, res: Response): Promise<void> => {
       const retry = await supabase
         .from("community_members")
         .select(
-          "community:community_id (id, name, slug, description, cover_image_url, member_count, status, is_approved, is_verified)",
+          "community:community_id (id, name, slug, description, cover_image_url, logo_image_url, member_count, status, is_approved, is_verified)",
         )
         .eq("pet_id", petId);
       if (retry.error) {
@@ -387,7 +395,7 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    const { petId, name, category, city, location_city, description, coverData, cover_image_url } = req.body as {
+    const { petId, name, category, city, location_city, description, coverData, cover_image_url, logoData, logo_image_url } = req.body as {
       petId?: string;
       name?: string;
       category?: string;
@@ -396,6 +404,8 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       description?: string;
       coverData?: string;
       cover_image_url?: string;
+      logoData?: string;
+      logo_image_url?: string;
     };
 
     if (!name || name.trim().length < 2) {
@@ -428,15 +438,22 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       slug = `${slug}-${Math.floor(100 + Math.random() * 900)}`;
     }
 
-    const rawCover = coverData || cover_image_url;
-    let coverUrl =
-      rawCover && !rawCover.startsWith("data:image/")
-        ? rawCover
-        : "https://images.unsplash.com/photo-1548199973-03cce0bbc87b?auto=format&fit=crop&w=1200&q=80";
-
-    if (rawCover && rawCover.startsWith("data:image/")) {
-      coverUrl = await uploadCover(supabase, rawCover, slug);
-    }
+    const defaultCover =
+      "https://images.unsplash.com/photo-1548199973-03cce0bbc87b?auto=format&fit=crop&w=1200&q=80";
+    const coverUrl = await resolvePackImageUrl(
+      supabase,
+      coverData || cover_image_url,
+      slug,
+      "cover",
+      defaultCover,
+    );
+    const logoUrl = await resolvePackImageUrl(
+      supabase,
+      logoData || logo_image_url,
+      slug,
+      "logo",
+      coverUrl,
+    );
 
     const requestedCategory = category?.trim() || packCategory;
     const packCity = city?.trim() || location_city?.trim() || null;
@@ -459,7 +476,7 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       requested_category: requestedCategory,
       city: packCity,
       created_by_pet_id: activePetId,
-      logo_image_url: coverUrl,
+      logo_image_url: logoUrl,
       rules: [] as string[],
     };
 

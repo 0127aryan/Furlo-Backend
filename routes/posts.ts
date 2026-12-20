@@ -1,11 +1,13 @@
 import { Router, Request, Response } from "express";
-import { createClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
 import { z } from "zod";
 import { broadcastFeedCounts, broadcastNewPost, broadcastModerationReport } from "../lib/feedBroadcast.js";
 import { attachPetType } from "../lib/inferPetType.js";
 import { normalizeHashtagParam, syncPostHashtags } from "../lib/hashtags.js";
-import { paginationMeta, parsePagination } from "../lib/pagination.js";
+import { paginationFromRows, paginationMeta, parsePagination } from "../lib/pagination.js";
+import { resolveRequestUserId } from "../lib/requestAuth.js";
+import { getSupabaseAdmin } from "../lib/supabaseAdmin.js";
+import { getTtlCache, setTtlCache } from "../lib/ttlCache.js";
 import { createNotificationHelper } from "./notifications.js";
 
 dotenv.config();
@@ -38,32 +40,8 @@ function getAccessToken(req: Request): string | null {
   return null;
 }
 
-async function resolveAuthenticatedUserId(
-  req: Request,
-  supabase: any,
-): Promise<string | null> {
-  const accessToken = getAccessToken(req);
-  if (!accessToken) return null;
-  try {
-    const {
-      data: { user },
-      error,
-    } = await supabase.auth.getUser(accessToken);
-    if (error || !user?.id) return null;
-    return user.id;
-  } catch {
-    return null;
-  }
-}
-
-function tallyByPostId(
-  rows: { post_id: string }[] | null,
-): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const row of rows || []) {
-    counts.set(row.post_id, (counts.get(row.post_id) || 0) + 1);
-  }
-  return counts;
+async function resolveAuthenticatedUserId(req: Request): Promise<string | null> {
+  return resolveRequestUserId(req);
 }
 
 async function recountLikes(
@@ -143,13 +121,11 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser(accessToken);
+    const supabase = getSupabaseAdmin();
+    const userId = await resolveRequestUserId(req);
+    const user = userId ? { id: userId } : null;
 
-    if (authError || !user) {
+    if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;
     }
@@ -232,7 +208,6 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
           hashtag_id
         )
       `,
-            { count: "exact" },
           )
           .eq("status", "active")
           .eq("post_hashtags.hashtag_id", hashtagFilterId)
@@ -272,7 +247,6 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
           display_order
         )
       `,
-            { count: "exact" },
           )
           .eq("status", "active");
 
@@ -284,9 +258,9 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
       feedQuery = feedQuery.eq("pet_id", authorPetId);
     }
 
-    const { data: posts, error, count } = await feedQuery
+    const { data: fetchedPosts, error } = await feedQuery
       .order("created_at", { ascending: false })
-      .range(offset, offset + limit - 1);
+      .range(offset, offset + limit);
 
     if (error) {
       console.error("[posts] Feed query error:", error.message);
@@ -294,18 +268,10 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const postIds = (posts || []).map((post: { id: string }) => post.id);
-    const [likeRows, commentRows, myLikes, mySaves] = await Promise.all([
-      postIds.length
-        ? supabase.from("likes").select("post_id").in("post_id", postIds)
-        : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
-      postIds.length
-        ? supabase
-            .from("comments")
-            .select("post_id")
-            .eq("status", "active")
-            .in("post_id", postIds)
-        : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
+    const paged = paginationFromRows(fetchedPosts, page, limit);
+    const posts = paged.items;
+    const postIds = posts.map((post: any) => post.id as string);
+    const [myLikes, mySaves] = await Promise.all([
       activePetId && postIds.length
         ? supabase
             .from("likes")
@@ -322,10 +288,6 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
         : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
     ]);
 
-    const likeCounts = (likeRows as any).error ? null : tallyByPostId((likeRows as any).data);
-    const commentCounts = (commentRows as any).error
-      ? null
-      : tallyByPostId((commentRows as any).data);
     const likedPostIds = new Set(
       ((myLikes as any).data || []).map((row: { post_id: string }) => row.post_id),
     );
@@ -333,13 +295,11 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
       ((mySaves as any).data || []).map((row: { post_id: string }) => row.post_id),
     );
 
-    const formattedPosts = (posts as any[] | null)?.map(({ post_hashtags: _ph, ...post }) => ({
+    const formattedPosts = (posts as any[]).map(({ post_hashtags: _ph, ...post }) => ({
       ...post,
       pets: attachPetType(post.pets as { breed?: string; pet_type?: string }),
-      like_count: likeCounts ? likeCounts.get(post.id) || 0 : post.like_count,
-      comment_count: commentCounts
-        ? commentCounts.get(post.id) || 0
-        : post.comment_count,
+      like_count: post.like_count || 0,
+      comment_count: post.comment_count || 0,
       hasLiked: likedPostIds.has(post.id),
       hasSaved: savedPostIds.has(post.id),
       media:
@@ -351,7 +311,10 @@ router.get("/feed", async (req: Request, res: Response): Promise<void> => {
 
     res.status(200).json({
       posts: formattedPosts,
-      ...paginationMeta(page, limit, count || 0),
+      page: paged.page,
+      limit: paged.limit,
+      totalCount: paged.totalCount,
+      hasMore: paged.hasMore,
     });
   } catch (err) {
     console.error("[posts] Feed error:", err);
@@ -371,13 +334,11 @@ router.get("/saved", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser(accessToken);
+    const supabase = getSupabaseAdmin();
+    const userId = await resolveRequestUserId(req);
+    const user = userId ? { id: userId } : null;
 
-    if (authError || !user) {
+    if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;
     }
@@ -385,7 +346,7 @@ router.get("/saved", async (req: Request, res: Response): Promise<void> => {
     const activePetId = String(req.query.petId || "").trim();
     const { page, limit, offset } = parsePagination(req.query);
 
-    const { data: savedRows, error, count } = await supabase
+    const { data: fetchedSavedRows, error } = await supabase
       .from("saved_posts")
       .select(
         `
@@ -426,12 +387,11 @@ router.get("/saved", async (req: Request, res: Response): Promise<void> => {
           )
         )
       `,
-        { count: "exact" },
       )
       .eq("user_id", user.id)
       .eq("posts.status", "active")
       .order("created_at", { ascending: false })
-      .range(offset, offset + limit - 1);
+      .range(offset, offset + limit);
 
     if (error) {
       console.error("[posts] Saved posts query error:", error.message);
@@ -439,7 +399,9 @@ router.get("/saved", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const rawPosts = (savedRows || [])
+    const pagedSaved = paginationFromRows(fetchedSavedRows, page, limit);
+    const savedRows = pagedSaved.items;
+    const rawPosts = savedRows
       .map((row: any) => (Array.isArray(row.posts) ? row.posts[0] : row.posts))
       .filter(Boolean);
 
@@ -448,17 +410,7 @@ router.get("/saved", async (req: Request, res: Response): Promise<void> => {
       .map((p: any) => p.accepted_answer_id)
       .filter(Boolean);
 
-    const [likeRows, commentRows, myLikes, acceptedAnswerRows] = await Promise.all([
-      postIds.length
-        ? supabase.from("likes").select("post_id").in("post_id", postIds)
-        : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
-      postIds.length
-        ? supabase
-            .from("comments")
-            .select("post_id")
-            .eq("status", "active")
-            .in("post_id", postIds)
-        : Promise.resolve({ data: [] as { post_id: string }[], error: null }),
+    const [myLikes, acceptedAnswerRows] = await Promise.all([
       activePetId && postIds.length
         ? supabase
             .from("likes")
@@ -488,10 +440,6 @@ router.get("/saved", async (req: Request, res: Response): Promise<void> => {
         : Promise.resolve({ data: [] as any[], error: null }),
     ]);
 
-    const likeCounts = (likeRows as any).error ? null : tallyByPostId((likeRows as any).data);
-    const commentCounts = (commentRows as any).error
-      ? null
-      : tallyByPostId((commentRows as any).data);
     const likedPostIds = new Set(
       ((myLikes as any).data || []).map((row: { post_id: string }) => row.post_id),
     );
@@ -503,10 +451,8 @@ router.get("/saved", async (req: Request, res: Response): Promise<void> => {
     const formattedPosts = rawPosts.map((post: any) => ({
       ...post,
       pets: attachPetType(post.pets as { breed?: string; pet_type?: string }),
-      like_count: likeCounts ? likeCounts.get(post.id) || 0 : post.like_count,
-      comment_count: commentCounts
-        ? commentCounts.get(post.id) || 0
-        : post.comment_count,
+      like_count: post.like_count || 0,
+      comment_count: post.comment_count || 0,
       hasLiked: likedPostIds.has(post.id),
       hasSaved: true,
       accepted_answer: post.accepted_answer_id
@@ -521,7 +467,10 @@ router.get("/saved", async (req: Request, res: Response): Promise<void> => {
 
     res.status(200).json({
       posts: formattedPosts,
-      ...paginationMeta(page, limit, count || 0),
+      page: pagedSaved.page,
+      limit: pagedSaved.limit,
+      totalCount: pagedSaved.totalCount,
+      hasMore: pagedSaved.hasMore,
     });
   } catch (err) {
     console.error("[posts] Saved posts error:", err);
@@ -556,15 +505,10 @@ router.get(
       }
 
       const activePetId = req.query.petId as string | undefined;
-      const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+      const supabase = getSupabaseAdmin();
 
-      const [likeRows, commentRows, myLikes] = await Promise.all([
-        supabase.from("likes").select("post_id").in("post_id", postIds),
-        supabase
-          .from("comments")
-          .select("post_id")
-          .eq("status", "active")
-          .in("post_id", postIds),
+      const [postRows, myLikes] = await Promise.all([
+        supabase.from("posts").select("id, like_count, comment_count").in("id", postIds),
         activePetId
           ? supabase
               .from("likes")
@@ -574,8 +518,12 @@ router.get(
           : Promise.resolve({ data: [] as { post_id: string }[] }),
       ]);
 
-      const likeCounts = tallyByPostId(likeRows.data);
-      const commentCounts = tallyByPostId(commentRows.data);
+      const countsById = new Map(
+        (postRows.data || []).map((row: { id: string; like_count?: number; comment_count?: number }) => [
+          row.id,
+          row,
+        ]),
+      );
       const likedPostIds = new Set(
         (myLikes.data || []).map((row) => row.post_id),
       );
@@ -583,8 +531,8 @@ router.get(
       res.status(200).json({
         posts: postIds.map((id) => ({
           id,
-          like_count: likeCounts.get(id) || 0,
-          comment_count: commentCounts.get(id) || 0,
+          like_count: countsById.get(id)?.like_count || 0,
+          comment_count: countsById.get(id)?.comment_count || 0,
           hasLiked: likedPostIds.has(id),
         })),
       });
@@ -608,7 +556,14 @@ router.get(
         ? Math.min(Math.floor(requestedLimit), 20)
         : 8;
 
-      const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+      const cacheKey = `trending-hashtags:${limit}`;
+      const cached = getTtlCache<unknown[]>(cacheKey);
+      if (cached) {
+        res.status(200).json(cached);
+        return;
+      }
+
+      const supabase = getSupabaseAdmin();
       const { data: hashtags, error } = await supabase
         .from("hashtags")
         .select("name, usage_count")
@@ -622,7 +577,9 @@ router.get(
         return;
       }
 
-      res.status(200).json(hashtags || []);
+      const payload = hashtags || [];
+      setTtlCache(cacheKey, payload, 30_000);
+      res.status(200).json(payload);
     } catch (err) {
       res.status(200).json([]);
     }
@@ -647,13 +604,11 @@ router.post("/create", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser(accessToken);
+    const supabase = getSupabaseAdmin();
+    const userId = await resolveRequestUserId(req);
+    const user = userId ? { id: userId } : null;
 
-    if (authError || !user) {
+    if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;
     }
@@ -859,7 +814,7 @@ router.post("/:id/like", async (req: Request, res: Response): Promise<void> => {
     }
 
     const postId = String(req.params.id);
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
 
     // Check if already liked
     const { data: existingLike } = await supabase
@@ -892,7 +847,8 @@ router.post("/:id/like", async (req: Request, res: Response): Promise<void> => {
     if (hasLiked) {
       // Trigger notification for post author
       try {
-        const { data: { user } } = await supabase.auth.getUser(accessToken);
+        const likeUserId = await resolveRequestUserId(req);
+        const user = likeUserId ? { id: likeUserId } : null;
         if (user) {
           const { data: post } = await supabase
             .from("posts")
@@ -949,13 +905,11 @@ router.post("/:id/save", async (req: Request, res: Response): Promise<void> => {
     }
 
     const postId = String(req.params.id);
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser(accessToken);
+    const supabase = getSupabaseAdmin();
+    const userId = await resolveRequestUserId(req);
+    const user = userId ? { id: userId } : null;
 
-    if (authError || !user) {
+    if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;
     }
@@ -1004,13 +958,11 @@ router.delete("/:id/save", async (req: Request, res: Response): Promise<void> =>
     }
 
     const postId = String(req.params.id);
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser(accessToken);
+    const supabase = getSupabaseAdmin();
+    const userId = await resolveRequestUserId(req);
+    const user = userId ? { id: userId } : null;
 
-    if (authError || !user) {
+    if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;
     }
@@ -1043,7 +995,7 @@ router.get(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const postId = req.params.id;
-      const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+      const supabase = getSupabaseAdmin();
 
       const { data: comments, error } = await supabase
         .from("comments")
@@ -1100,8 +1052,9 @@ router.post(
       }
 
       const postId = String(req.params.id);
-      const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
-      const { data: { user } } = await supabase.auth.getUser(accessToken);
+      const supabase = getSupabaseAdmin();
+      const commentUserId = await resolveRequestUserId(req);
+      const user = commentUserId ? { id: commentUserId } : null;
       if (!user) {
         res.status(401).json({ error: "Invalid user session" });
         return;
@@ -1228,7 +1181,7 @@ router.post(
       }
 
       const postId = req.params.id;
-      const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+      const supabase = getSupabaseAdmin();
 
       const { reporterPetId, reason, details } = parsed.data;
 
@@ -1276,14 +1229,12 @@ router.delete("/:id", async (req: Request, res: Response): Promise<void> => {
     }
 
     const postId = String(req.params.id);
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
 
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser(accessToken);
+    const userId = await resolveRequestUserId(req);
+    const user = userId ? { id: userId } : null;
 
-    if (authError || !user) {
+    if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;
     }
@@ -1343,7 +1294,7 @@ router.delete("/:id", async (req: Request, res: Response): Promise<void> => {
  */
 router.get("/qa/questions", async (req: Request, res: Response): Promise<void> => {
   try {
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
     const category = String(req.query.category || "").trim();
     const unanswered = req.query.unanswered === "true";
     const filter = String(req.query.filter || "all").trim().toLowerCase();
@@ -1382,7 +1333,6 @@ router.get("/qa/questions", async (req: Request, res: Response): Promise<void> =
           display_order
         )
       `,
-        { count: "exact" },
       )
       .eq("status", "active")
       .eq("post_type", "question");
@@ -1405,9 +1355,9 @@ router.get("/qa/questions", async (req: Request, res: Response): Promise<void> =
       query = query.or(`caption.ilike.%${search}%,topic_category.ilike.%${search}%`);
     }
 
-    const { data: questions, error, count } = await query
+    const { data: fetchedQuestions, error } = await query
       .order("created_at", { ascending: false })
-      .range(offset, offset + limit - 1);
+      .range(offset, offset + limit);
 
     if (error) {
       console.error("[posts] Q&A query error:", error.message);
@@ -1415,8 +1365,10 @@ router.get("/qa/questions", async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    const postIds = (questions || []).map((q) => q.id);
-    const acceptedAnswerIds = (questions || [])
+    const pagedQuestions = paginationFromRows(fetchedQuestions, page, limit);
+    const questions = pagedQuestions.items;
+    const postIds = questions.map((q) => q.id);
+    const acceptedAnswerIds = questions
       .map((q) => q.accepted_answer_id)
       .filter(Boolean);
 
@@ -1446,7 +1398,7 @@ router.get("/qa/questions", async (req: Request, res: Response): Promise<void> =
       }
     }
 
-    const viewerUserId = await resolveAuthenticatedUserId(req, supabase);
+    const viewerUserId = await resolveAuthenticatedUserId(req);
     let likedPostIds = new Set<string>();
     let savedPostIds = new Set<string>();
     if (postIds.length > 0) {
@@ -1485,7 +1437,10 @@ router.get("/qa/questions", async (req: Request, res: Response): Promise<void> =
 
     res.status(200).json({
       questions: formattedQuestions,
-      ...paginationMeta(page, limit, count || 0),
+      page: pagedQuestions.page,
+      limit: pagedQuestions.limit,
+      totalCount: pagedQuestions.totalCount,
+      hasMore: pagedQuestions.hasMore,
     });
   } catch (err) {
     console.error("[posts] Q&A Hub error:", err);
@@ -1499,7 +1454,13 @@ router.get("/qa/questions", async (req: Request, res: Response): Promise<void> =
  */
 router.get("/qa/trending", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const cached = getTtlCache<{ trending: unknown[] }>("qa-trending");
+    if (cached) {
+      res.status(200).json(cached);
+      return;
+    }
+
+    const supabase = getSupabaseAdmin();
     const { data: questions } = await supabase
       .from("posts")
       .select("id, caption, like_count, comment_count, created_at")
@@ -1510,7 +1471,9 @@ router.get("/qa/trending", async (_req: Request, res: Response): Promise<void> =
       .order("created_at", { ascending: false })
       .limit(5);
 
-    res.status(200).json({ trending: questions || [] });
+    const payload = { trending: questions || [] };
+    setTtlCache("qa-trending", payload, 20_000);
+    res.status(200).json(payload);
   } catch (err) {
     res.status(200).json({ trending: [] });
   }
@@ -1522,7 +1485,13 @@ router.get("/qa/trending", async (_req: Request, res: Response): Promise<void> =
  */
 router.get("/qa/top-helpers", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const cached = getTtlCache<{ helpers: unknown[] }>("qa-top-helpers");
+    if (cached) {
+      res.status(200).json(cached);
+      return;
+    }
+
+    const supabase = getSupabaseAdmin();
 
     // 1. Fetch all active Q&A question post IDs
     const { data: qaPosts } = await supabase
@@ -1589,7 +1558,9 @@ router.get("/qa/top-helpers", async (_req: Request, res: Response): Promise<void
         .filter(Boolean);
     }
 
-    res.status(200).json({ helpers: pets });
+    const payload = { helpers: pets };
+    setTtlCache("qa-top-helpers", payload, 30_000);
+    res.status(200).json(payload);
   } catch (err) {
     console.error("[posts] top-helpers error:", err);
     res.status(200).json({ helpers: [] });
@@ -1604,7 +1575,7 @@ router.get("/single/:id", async (req: Request, res: Response): Promise<void> => 
   try {
     const postId = req.params.id;
     const activePetId = req.query.petId as string | undefined;
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
 
     const { data: post, error } = await supabase
       .from("posts")
@@ -1651,7 +1622,7 @@ router.get("/single/:id", async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    const viewerUserId = await resolveAuthenticatedUserId(req, supabase);
+    const viewerUserId = await resolveAuthenticatedUserId(req);
     const [likeRes, saveRes] = await Promise.all([
       activePetId
         ? supabase
@@ -1734,10 +1705,11 @@ router.post("/:id/accept-answer", async (req: Request, res: Response): Promise<v
       return;
     }
 
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
 
     // Verify user owns pet
-    const { data: { user } } = await supabase.auth.getUser(accessToken);
+    const ownerUserId = await resolveRequestUserId(req);
+    const user = ownerUserId ? { id: ownerUserId } : null;
     if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;
@@ -1855,10 +1827,11 @@ router.post("/:id/unaccept-answer", async (req: Request, res: Response): Promise
       return;
     }
 
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
 
     // Verify user owns pet
-    const { data: { user } } = await supabase.auth.getUser(accessToken);
+    const ownerUserId = await resolveRequestUserId(req);
+    const user = ownerUserId ? { id: ownerUserId } : null;
     if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;
@@ -1931,9 +1904,10 @@ router.post("/:id/mark-solved", async (req: Request, res: Response): Promise<voi
       return;
     }
 
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
 
-    const { data: { user } } = await supabase.auth.getUser(accessToken);
+    const ownerUserId = await resolveRequestUserId(req);
+    const user = ownerUserId ? { id: ownerUserId } : null;
     if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;
@@ -2001,9 +1975,10 @@ router.post("/:id/mark-unsolved", async (req: Request, res: Response): Promise<v
       return;
     }
 
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
 
-    const { data: { user } } = await supabase.auth.getUser(accessToken);
+    const ownerUserId = await resolveRequestUserId(req);
+    const user = ownerUserId ? { id: ownerUserId } : null;
     if (!user) {
       res.status(401).json({ error: "Invalid session" });
       return;

@@ -48,3 +48,16 @@ export function paginationMeta(
     hasMore: page * limit < safeTotal,
   };
 }
+
+/** Infer pagination from a limit+1 fetch instead of an exact COUNT(*). */
+export function paginationFromRows<T>(
+  rows: T[] | null | undefined,
+  page: number,
+  limit: number,
+): { items: T[] } & PaginationMeta {
+  const list = rows || [];
+  const hasMore = list.length > limit;
+  const items = hasMore ? list.slice(0, limit) : list;
+  const totalCount = (page - 1) * limit + items.length + (hasMore ? 1 : 0);
+  return { items, ...paginationMeta(page, limit, totalCount) };
+}

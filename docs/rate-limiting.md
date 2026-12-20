@@ -24,7 +24,7 @@ Apply migration `20260928_rate_limit_buckets.sql` with `npm run migrate`.
 
 | Traffic | Key | Limit |
 |---------|-----|--------|
-| Auth POST (signup, login, OTP resend, verify OTP, OAuth exchange) | `auth:email:*` + `auth:ip:*` | Dual-axis; email skipped if body has no email |
+| Auth POST (signup, login, OTP resend, verify OTP, OAuth exchange, forgot/reset password) | `auth:email:*` + `auth:ip:*` | Dual-axis; email skipped if body has no email |
 | Unauthenticated API | `public:ip:*` | Token bucket per IP |
 | Valid JWT (signature verified with `SUPABASE_JWT_SECRET`) | `user:<sub>` | Tier from `users.is_admin` / `users.rate_limit_tier` inside RPC |
 | Invalid / forged JWT | `public:ip:*` | Never a per-user bucket |

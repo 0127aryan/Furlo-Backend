@@ -74,8 +74,15 @@ const getAccessToken = (req: Request): string | null => {
 };
 
 function clearSessionCookies(res: Response): void {
-  res.clearCookie("furlo_session", { path: "/" });
-  res.clearCookie("furlo_refresh", { path: "/" });
+  // Match the flags used when the cookies were set, otherwise browsers keep them.
+  const opts = {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax" as const,
+    path: "/",
+  };
+  res.clearCookie("furlo_session", opts);
+  res.clearCookie("furlo_refresh", opts);
 }
 
 function clearOAuthStateCookie(res: Response): void {
@@ -999,27 +1006,32 @@ router.post("/refresh", async (req: Request, res: Response): Promise<void> => {
 router.post("/logout", async (req: Request, res: Response): Promise<void> => {
   try {
     const accessToken = getAccessToken(req);
-    
-    // Clear cookies regardless of Supabase logout outcome
-    res.clearCookie("furlo_session", { path: "/" });
-    res.clearCookie("furlo_refresh", { path: "/" });
+
+    // Clear cookies first so the browser can leave immediately.
+    clearSessionCookies(res);
+    res.status(200).json({ message: "Logged out successfully." });
 
     if (accessToken) {
-      const supabase = createClient(supabaseUrl!, supabaseServiceKey!, {
-        auth: {
-          persistSession: false,
-          autoRefreshToken: false,
-        },
-      });
-      
-      // Sign out user using the user's specific access token to invalidate it
-      await supabase.auth.admin.signOut(accessToken);
+      void (async () => {
+        try {
+          const supabase = createClient(supabaseUrl!, supabaseServiceKey!, {
+            auth: {
+              persistSession: false,
+              autoRefreshToken: false,
+            },
+          });
+          await supabase.auth.admin.signOut(accessToken);
+        } catch (signOutErr) {
+          console.error("[auth] Logout sign-out error:", signOutErr);
+        }
+      })();
     }
-
-    res.status(200).json({ message: "Logged out successfully." });
   } catch (err) {
     console.error("[auth] Logout error:", err);
-    res.status(500).json({ error: "Internal server error during logout." });
+    if (!res.headersSent) {
+      clearSessionCookies(res);
+      res.status(500).json({ error: "Internal server error during logout." });
+    }
   }
 });
 

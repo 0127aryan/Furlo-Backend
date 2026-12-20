@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parsePagination, paginationMeta } from '../../lib/pagination.js'
+import { parsePagination, paginationMeta, paginationFromRows } from '../../lib/pagination.js'
 
 describe('parsePagination', () => {
   it('defaults to page=1, limit=10, offset=0', () => {
@@ -86,5 +86,28 @@ describe('paginationMeta', () => {
 
   it('returns hasMore=false when page*limit >= totalCount (page 3)', () => {
     expect(paginationMeta(3, 5, 12)).toEqual({ page: 3, limit: 5, totalCount: 12, hasMore: false })
+  })
+})
+
+describe('paginationFromRows', () => {
+  it('slices the extra row and reports hasMore', () => {
+    const rows = Array.from({ length: 11 }, (_, i) => i)
+    expect(paginationFromRows(rows, 1, 10)).toEqual({
+      items: rows.slice(0, 10),
+      page: 1,
+      limit: 10,
+      totalCount: 11,
+      hasMore: true,
+    })
+  })
+
+  it('reports the end of the list when fewer than limit+1 rows return', () => {
+    expect(paginationFromRows(['a', 'b'], 2, 10)).toEqual({
+      items: ['a', 'b'],
+      page: 2,
+      limit: 10,
+      totalCount: 12,
+      hasMore: false,
+    })
   })
 })

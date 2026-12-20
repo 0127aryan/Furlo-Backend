@@ -1,10 +1,11 @@
-import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   authBackoffMaxMs,
   publicIpWindowMs,
   rateLimitConfig,
   userWindowMs,
 } from "./rateLimitConfig.js";
+import { getSupabaseAdmin } from "./supabaseAdmin.js";
 
 export type ConsumeRateLimitResult = {
   allowed: boolean;
@@ -14,19 +15,26 @@ export type ConsumeRateLimitResult = {
   rateLimitTier: string | null;
 };
 
-let supabaseAdmin: SupabaseClient | null = null;
-
-function getSupabaseAdmin(): SupabaseClient | null {
-  const url = process.env.SUPABASE_URL;
-  const key =
-    process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) {
+function getRateLimitClient(): SupabaseClient | null {
+  try {
+    return getSupabaseAdmin();
+  } catch {
     return null;
   }
-  if (!supabaseAdmin) {
-    supabaseAdmin = createClient(url, key);
+}
+
+const ALLOWED_CACHE_MS = 1500;
+const allowedCache = new Map<string, { expiresAt: number; result: ConsumeRateLimitResult }>();
+const inflight = new Map<string, Promise<ConsumeRateLimitResult | null>>();
+
+function readAllowedCache(key: string): ConsumeRateLimitResult | null {
+  const hit = allowedCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    allowedCache.delete(key);
+    return null;
   }
-  return supabaseAdmin;
+  return hit.result;
 }
 
 type RpcRow = {
@@ -72,7 +80,7 @@ export async function consumeRateLimitBucket(params: {
   cost?: number;
   userId?: string | null;
 }): Promise<ConsumeRateLimitResult | null> {
-  const supabase = getSupabaseAdmin();
+  const supabase = getRateLimitClient();
   if (!supabase) {
     console.error("[rate-limit] Supabase env missing — skipping limit check");
     return { allowed: true, tokensRemaining: 0, retryAfterMs: 0, isAdmin: null, rateLimitTier: null };
@@ -105,21 +113,51 @@ export async function consumeRateLimitBucket(params: {
   return mapRow(row);
 }
 
-export async function consumePublicIpLimit(clientIp: string): Promise<ConsumeRateLimitResult | null> {
-  return consumeRateLimitBucket({
-    key: `public:ip:${clientIp}`,
-    capacity: rateLimitConfig.publicIpPerMin,
-    windowMs: publicIpWindowMs(),
+async function consumeCachedLimit(
+  key: string,
+  run: () => Promise<ConsumeRateLimitResult | null>,
+): Promise<ConsumeRateLimitResult | null> {
+  const cached = readAllowedCache(key);
+  if (cached) return cached;
+
+  const pending = inflight.get(key);
+  if (pending) return pending;
+
+  const promise = (async () => {
+    const result = await run();
+    if (result?.allowed) {
+      allowedCache.set(key, { expiresAt: Date.now() + ALLOWED_CACHE_MS, result });
+    }
+    return result;
+  })().finally(() => {
+    inflight.delete(key);
   });
+
+  inflight.set(key, promise);
+  return promise;
+}
+
+export async function consumePublicIpLimit(clientIp: string): Promise<ConsumeRateLimitResult | null> {
+  const key = `public:ip:${clientIp}`;
+  return consumeCachedLimit(key, () =>
+    consumeRateLimitBucket({
+      key,
+      capacity: rateLimitConfig.publicIpPerMin,
+      windowMs: publicIpWindowMs(),
+    }),
+  );
 }
 
 export async function consumeUserLimit(userId: string): Promise<ConsumeRateLimitResult | null> {
-  return consumeRateLimitBucket({
-    key: `user:${userId}`,
-    capacity: rateLimitConfig.userFreePerMin,
-    windowMs: userWindowMs(),
-    userId,
-  });
+  const key = `user:${userId}`;
+  return consumeCachedLimit(key, () =>
+    consumeRateLimitBucket({
+      key,
+      capacity: rateLimitConfig.userFreePerMin,
+      windowMs: userWindowMs(),
+      userId,
+    }),
+  );
 }
 
 export async function consumeAuthEmailLimit(email: string): Promise<ConsumeRateLimitResult | null> {
@@ -139,7 +177,7 @@ export async function consumeAuthIpLimit(clientIp: string): Promise<ConsumeRateL
 }
 
 export async function resetAuthEmailStrikes(email: string): Promise<void> {
-  const supabase = getSupabaseAdmin();
+  const supabase = getRateLimitClient();
   if (!supabase) {
     return;
   }

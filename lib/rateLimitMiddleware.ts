@@ -19,13 +19,26 @@ const AUTH_SENSITIVE_POST_PATHS = new Set([
   "/resend-confirmation",
   "/verify-email-otp",
   "/oauth/exchange",
+  "/forgot-password",
+  "/recover-session",
+  "/reset-password",
 ]);
 
 function isHealthOrOptions(req: Request): boolean {
   if (req.method === "OPTIONS") {
     return true;
   }
-  return req.method === "GET" && (req.path === "/health" || req.originalUrl === "/health");
+  if (req.method !== "GET") {
+    return false;
+  }
+  const path = req.path || "";
+  const original = req.originalUrl || "";
+  return (
+    path === "/health" ||
+    original === "/health" ||
+    path === "/supabase-config" ||
+    original.startsWith("/auth/supabase-config")
+  );
 }
 
 function isAuthSensitivePost(req: Request): boolean {

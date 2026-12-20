@@ -47,6 +47,21 @@ Example Magic Link template:
 
 Optional: update **Confirm signup** the same way for legacy flows; Furlo signup no longer uses `auth.signUp()` confirmation emails.
 
+## Password reset email
+
+Forgot password sends a **Reset Password** email (`resetPasswordForEmail`). This is a separate template from Magic Link / OTP.
+
+1. **Authentication → Email Templates → Reset Password**
+2. Paste the HTML in [`reset-password-email.html`](./reset-password-email.html).
+3. The button must use a token-hash link, **not** a 6-digit code:
+
+   `{{ .SiteURL }}/reset-password?token_hash={{ .TokenHash }}&type=recovery`
+
+4. Do **not** put `{{ .ConfirmationURL }}` in this template if you want the Furlo `/reset-password` page. The default confirmation URL goes through Supabase verify and can miss the reset form.
+5. Keep **Magic link or OTP** on `{{ .Token }}` so signup still sends a 6-digit code.
+
+`{{ .SiteURL }}` must match the environment you are testing (`http://localhost:3000` locally, `https://dev.furlopets.in` on dev).
+
 ## URL configuration
 
 **Authentication → URL Configuration**
@@ -55,7 +70,9 @@ Optional: update **Confirm signup** the same way for legacy flows; Furlo signup 
 |---------|-----------|
 | Site URL | `https://dev.furlopets.in` |
 | Redirect URLs | `https://dev.furlopets.in/auth/callback` |
+| | `https://dev.furlopets.in/reset-password` |
 | | `http://localhost:3000/auth/callback` |
+| | `http://localhost:3000/reset-password` |
 | | `furlo://auth/callback` |
 
 Backend: `FRONTEND_URL=https://dev.furlopets.in` (no trailing slash) on the server using this project.
@@ -129,6 +146,8 @@ Then Google typically shows **Sign in to auth.furlopets.in** (or your chosen sub
 | 4 | Google web | Redirect to feed or onboarding |
 | 5 | Google mobile | `furlo://auth/callback` + tokens stored |
 | 6 | `public.users` row | New auth user mirrored |
+| 7 | Forgot password email | Inbox shows Furlo reset template with a **Reset Paw-sword** link |
+| 8 | Reset link | Opens `/reset-password`, new password works on sign-in |
 
 ## Troubleshooting
 
@@ -136,3 +155,5 @@ Then Google typically shows **Sign in to auth.furlopets.in** (or your chosen sub
 - **Redirect after Google fails** — Furlo URL must be in Supabase Redirect URLs, not Google.
 - **No email** — SMTP credentials, spam folder, 60s resend cooldown.
 - **Invalid OTP** — Code expired; use Resend code.
+- **Reset email has no Furlo button** — Reset Password template was not pasted, or Site URL does not match the app origin.
+- **Reset link opens feed / join** — Add `/reset-password` to Redirect URLs and use the token-hash template above.

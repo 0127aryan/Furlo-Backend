@@ -1,9 +1,10 @@
 import { Router, Request, Response } from "express";
-import { createClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
 
 import { broadcastNotification } from "../lib/feedBroadcast.js";
 import { sendPushForNotification } from "../lib/pushNotifications.js";
+import { resolveRequestUserId } from "../lib/requestAuth.js";
+import { getSupabaseAdmin } from "../lib/supabaseAdmin.js";
 
 dotenv.config();
 
@@ -151,11 +152,8 @@ export async function createNotificationHelper(
 }
 
 async function resolveAuthenticatedUser(req: Request, res: Response, supabase: any) {
-  let accessToken = getAccessToken(req);
-  if (accessToken) {
-    const { data: { user }, error } = await supabase.auth.getUser(accessToken);
-    if (!error && user) return user;
-  }
+  const userId = await resolveRequestUserId(req);
+  if (userId) return { id: userId };
 
   const refreshToken = getCookie(req, "furlo_refresh");
   if (refreshToken) {
@@ -180,13 +178,57 @@ async function resolveAuthenticatedUser(req: Request, res: Response, supabase: a
   return null;
 }
 
+async function ownedPetIds(supabase: any, userId: string): Promise<string[]> {
+  const { data: ownedPets } = await supabase
+    .from("pets")
+    .select("id")
+    .eq("owner_id", userId);
+  return (ownedPets || []).map((pet: { id: string }) => pet.id);
+}
+
+function applyNotificationRecipientFilter(query: any, userId: string, petIds: string[]) {
+  if (petIds.length > 0) {
+    return query.or(`user_id.eq.${userId},recipient_pet_id.in.(${petIds.join(",")})`);
+  }
+  return query.eq("user_id", userId);
+}
+
+/**
+ * GET /notifications/unread-count
+ * Cheap badge count for the mobile tab bar
+ */
+router.get("/unread-count", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const supabase = getSupabaseAdmin();
+    const user = await resolveAuthenticatedUser(req, res, supabase);
+
+    if (!user) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    const petIds = await ownedPetIds(supabase, user.id);
+    let unreadQuery = supabase
+      .from("notifications")
+      .select("id", { count: "exact", head: true })
+      .eq("is_read", false);
+    unreadQuery = applyNotificationRecipientFilter(unreadQuery, user.id, petIds);
+
+    const { count: unreadCount } = await unreadQuery;
+    res.status(200).json({ unreadCount: unreadCount || 0 });
+  } catch (err) {
+    console.error("[notifications] unread-count exception:", err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
 /**
  * GET /notifications
  * Fetch user's notifications list and unread count
  */
 router.get("/", async (req: Request, res: Response): Promise<void> => {
   try {
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
     const user = await resolveAuthenticatedUser(req, res, supabase);
 
     if (!user) {
@@ -294,7 +336,7 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
  */
 router.post("/mark-read", async (req: Request, res: Response): Promise<void> => {
   try {
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
     const user = await resolveAuthenticatedUser(req, res, supabase);
 
     if (!user) {
@@ -339,7 +381,7 @@ router.post("/mark-read", async (req: Request, res: Response): Promise<void> => 
  */
 router.get("/settings", async (req: Request, res: Response): Promise<void> => {
   try {
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
     const user = await resolveAuthenticatedUser(req, res, supabase);
 
     if (!user) {
@@ -392,7 +434,7 @@ router.get("/settings", async (req: Request, res: Response): Promise<void> => {
  */
 router.post("/settings", async (req: Request, res: Response): Promise<void> => {
   try {
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
     const user = await resolveAuthenticatedUser(req, res, supabase);
 
     if (!user) {
@@ -442,7 +484,7 @@ router.post("/settings", async (req: Request, res: Response): Promise<void> => {
  */
 router.post("/register-device", async (req: Request, res: Response): Promise<void> => {
   try {
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
     const user = await resolveAuthenticatedUser(req, res, supabase);
 
     if (!user) {
@@ -496,7 +538,7 @@ router.post("/register-device", async (req: Request, res: Response): Promise<voi
  */
 router.delete("/register-device", async (req: Request, res: Response): Promise<void> => {
   try {
-    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const supabase = getSupabaseAdmin();
     const user = await resolveAuthenticatedUser(req, res, supabase);
 
     if (!user) {

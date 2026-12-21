@@ -18,7 +18,7 @@ RATE_LIMIT_AUTH_BACKOFF_MAX_SEC=32
 POST_RATE_LIMIT_PER_HOUR=10
 ```
 
-Apply migration `20260928_rate_limit_buckets.sql` with `npm run migrate`.
+Apply migration `20260928_rate_limit_buckets.sql` with `npm run migrate`. Then apply `20261221_rate_limit_rls.sql` so `consume_rate_limit_bucket` and `reset_rate_limit_strikes` run as `SECURITY DEFINER` with `search_path` pinned, RLS stays enabled on `rate_limit_buckets`, and only `service_role` can execute the RPCs or write the table. The backend admin client must keep REST calls on the service-role key; a user session on that client would make the limiter RPC run as `authenticated` and fail.
 
 ## Behavior
 

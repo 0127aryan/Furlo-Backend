@@ -6,7 +6,7 @@ import { broadcastFollow, broadcastWag } from "../lib/feedBroadcast.js";
 import { attachPetType, inferPetTypeFromBreed } from "../lib/inferPetType.js";
 import { createNotificationHelper } from "./notifications.js";
 import { resetAuthRateLimitAfterSuccess } from "../lib/authRateLimitReset.js";
-import { getSupabaseAdmin } from "../lib/supabaseAdmin.js";
+import { createSupabaseAuthClient, getSupabaseAdmin } from "../lib/supabaseAdmin.js";
 import { verifySupabaseAccessToken } from "../lib/supabaseJwt.js";
 
 const router = Router();
@@ -253,7 +253,7 @@ async function resolveSessionUser(
   }
 
   if (refreshToken) {
-    const { data, error } = await supabase.auth.refreshSession({
+    const { data, error } = await createSupabaseAuthClient().auth.refreshSession({
       refresh_token: refreshToken,
     });
     if (!error && data.session?.user) {

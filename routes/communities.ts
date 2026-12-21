@@ -19,9 +19,39 @@ const PACK_CATEGORIES = ["local", "breed", "nutrition", "training"] as const;
 type PackCategory = (typeof PACK_CATEGORIES)[number];
 
 const CORE_SELECT =
-  "id, name, slug, description, cover_image_url, logo_image_url, member_count, is_active, created_at, status, is_approved, is_verified";
+  "id, name, slug, description, cover_image_url, logo_image_url, member_count, is_active, created_at, status, is_approved, is_verified, is_featured";
 const FULL_SELECT =
-  "id, name, slug, description, cover_image_url, member_count, is_active, created_at, category, city, created_by_pet_id, rules, logo_image_url, status, is_approved, is_verified";
+  "id, name, slug, description, cover_image_url, member_count, is_active, created_at, category, city, created_by_pet_id, rules, logo_image_url, status, is_approved, is_verified, is_featured";
+
+const DEFAULT_PACK_RULES = [
+  "Be kind and respectful to all pet parents and pets in the pack.",
+  "Keep posts relevant to pack topics, meetups, and pet care.",
+  "No commercial spam or unauthorized product sales without mod approval.",
+  "Always practice safe, supervised play during offline meetups! 🐾",
+];
+const MAX_EXTRA_PACK_RULES = 10;
+const MAX_PACK_RULE_LENGTH = 200;
+
+function sanitizeExtraPackRules(value: unknown): { rules?: string[]; error?: string } {
+  if (value === undefined) return {};
+  if (!Array.isArray(value)) return { error: "Pack rules must be a list of extra rules." };
+  const defaults = new Set(DEFAULT_PACK_RULES.map((rule) => rule.trim().toLowerCase()));
+  const seen = new Set<string>();
+  const rules: string[] = [];
+  for (const raw of value) {
+    if (typeof raw !== "string") return { error: "Each pack rule must be text." };
+    const rule = raw.trim().slice(0, MAX_PACK_RULE_LENGTH);
+    if (!rule) continue;
+    const key = rule.toLowerCase();
+    if (defaults.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    rules.push(rule);
+    if (rules.length > MAX_EXTRA_PACK_RULES) {
+      return { error: `A pack can have at most ${MAX_EXTRA_PACK_RULES} extra rules.` };
+    }
+  }
+  return { rules };
+}
 
 function db(): SupabaseClient {
   return getSupabaseAdmin();
@@ -179,13 +209,14 @@ function mapCommunity(
     slug: row.slug,
     description: row.description ?? "",
     cover_image_url: row.cover_image_url ?? null,
-    logo_image_url: row.logo_image_url ?? row.cover_image_url ?? null,
+    logo_image_url: row.logo_image_url ?? null,
     member_count: row.member_count ?? 0,
     category: (row.category as string) || (row.requested_category as string) || "General",
     requested_category: (row.requested_category as string) || (row.category as string) || "General",
     city: (row.city as string) || null,
     created_by_pet_id: row.created_by_pet_id ?? null,
     rules: Array.isArray(row.rules) ? row.rules : [],
+    is_featured: row.is_featured === true,
     is_active: row.is_active,
     status,
     is_approved: isApproved,
@@ -202,6 +233,40 @@ async function requireUser(req: Request, _supabase: SupabaseClient) {
   const userId = await resolveRequestUserId(req);
   if (!userId) return { error: "Unauthorized" as const, user: null };
   return { error: null, user: { id: userId } };
+}
+
+async function userIsAdmin(supabase: SupabaseClient, userId: string): Promise<boolean> {
+  const { data: userRow } = await supabase
+    .from("users")
+    .select("id, role, is_admin, email")
+    .eq("id", userId)
+    .maybeSingle();
+
+  return Boolean(
+    userRow?.is_admin === true ||
+      userRow?.is_admin === "true" ||
+      userRow?.role === "super_admin" ||
+      userRow?.role === "admin" ||
+      userRow?.email === "admin@furlo.com" ||
+      userRow?.email === "aryan@furlo.com" ||
+      userRow?.email === "aryankhandelwal0127@gmail.com",
+  );
+}
+
+async function userCanEditCommunity(
+  supabase: SupabaseClient,
+  userId: string,
+  community: { created_by_pet_id?: string | null },
+): Promise<boolean> {
+  if (await userIsAdmin(supabase, userId)) return true;
+  const creatorPetId = community.created_by_pet_id;
+  if (!creatorPetId) return false;
+  const { data: pet } = await supabase
+    .from("pets")
+    .select("id, owner_id")
+    .eq("id", creatorPetId)
+    .maybeSingle();
+  return pet?.owner_id === userId;
 }
 
 /**
@@ -319,8 +384,33 @@ router.get("/", async (req: Request, res: Response): Promise<void> => {
       });
     });
 
+    let featured = formatted.find((pack) => pack.is_featured) || null;
+    if (!featured) {
+      const featuredQuery = await supabase
+        .from("communities")
+        .select(FULL_SELECT)
+        .eq("is_featured", true)
+        .eq("is_active", true)
+        .maybeSingle();
+      if (!featuredQuery.error && featuredQuery.data) {
+        const featuredId = String(featuredQuery.data.id);
+        let featuredJoined = joinedIds.has(featuredId);
+        if (petId && !featuredJoined) {
+          const { data: membership } = await supabase
+            .from("community_members")
+            .select("id")
+            .eq("community_id", featuredId)
+            .eq("pet_id", petId)
+            .maybeSingle();
+          featuredJoined = Boolean(membership);
+        }
+        featured = mapCommunity(featuredQuery.data as Record<string, unknown>, { joined: featuredJoined });
+      }
+    }
+
     res.status(200).json({
       communities: formatted,
+      featured,
       page: paged.page,
       limit: paged.limit,
       totalCount: paged.totalCount,
@@ -395,7 +485,7 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    const { petId, name, category, city, location_city, description, coverData, cover_image_url, logoData, logo_image_url } = req.body as {
+    const { petId, name, category, city, location_city, description, coverData, cover_image_url, logoData, logo_image_url, rules } = req.body as {
       petId?: string;
       name?: string;
       category?: string;
@@ -406,7 +496,14 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       cover_image_url?: string;
       logoData?: string;
       logo_image_url?: string;
+      rules?: unknown;
     };
+
+    const parsedRules = sanitizeExtraPackRules(rules);
+    if (parsedRules.error) {
+      res.status(400).json({ error: parsedRules.error });
+      return;
+    }
 
     if (!name || name.trim().length < 2) {
       res.status(400).json({ error: "Pack name must be at least 2 characters" });
@@ -447,13 +544,10 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       "cover",
       defaultCover,
     );
-    const logoUrl = await resolvePackImageUrl(
-      supabase,
-      logoData || logo_image_url,
-      slug,
-      "logo",
-      coverUrl,
-    );
+    const logoRaw = logoData || logo_image_url;
+    const logoUrl = logoRaw
+      ? await resolvePackImageUrl(supabase, logoRaw, slug, "logo", "")
+      : null;
 
     const requestedCategory = category?.trim() || packCategory;
     const packCity = city?.trim() || location_city?.trim() || null;
@@ -476,8 +570,8 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       requested_category: requestedCategory,
       city: packCity,
       created_by_pet_id: activePetId,
-      logo_image_url: logoUrl,
-      rules: [] as string[],
+      logo_image_url: logoUrl || null,
+      rules: parsedRules.rules || [],
     };
 
     const insertBare = {
@@ -516,6 +610,131 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
   } catch (err) {
     console.error("[communities] Create error:", err);
     res.status(500).json({ error: "Failed to create pack" });
+  }
+});
+
+/**
+ * PATCH /communities/:id
+ * Update pack details, banner, and profile pic. Admins and the pack creator only.
+ */
+router.patch("/:id", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const supabase = db();
+    const auth = await requireUser(req, supabase);
+    if (auth.error || !auth.user) {
+      res.status(401).json({ error: auth.error || "Unauthorized" });
+      return;
+    }
+
+    const communityId = String(req.params.id || "").trim();
+    const { data: existing, error: loadError } = await supabase
+      .from("communities")
+      .select(FULL_SELECT)
+      .eq("id", communityId)
+      .maybeSingle();
+
+    if (loadError || !existing) {
+      res.status(404).json({ error: "Community not found" });
+      return;
+    }
+
+    const allowed = await userCanEditCommunity(supabase, auth.user.id, existing);
+    if (!allowed) {
+      res.status(403).json({ error: "Only the pack creator or an admin can edit this pack." });
+      return;
+    }
+
+    const { name, category, city, location_city, description, coverData, cover_image_url, logoData, logo_image_url, rules } =
+      req.body as {
+        name?: string;
+        category?: string;
+        city?: string;
+        location_city?: string;
+        description?: string;
+        coverData?: string;
+        cover_image_url?: string;
+        logoData?: string;
+        logo_image_url?: string | null;
+        rules?: unknown;
+      };
+
+    const updates: Record<string, unknown> = {};
+    if (typeof name === "string") {
+      if (name.trim().length < 2) {
+        res.status(400).json({ error: "Pack name must be at least 2 characters" });
+        return;
+      }
+      updates.name = name.trim();
+    }
+    if (typeof description === "string") {
+      updates.description = description.trim().slice(0, 300);
+    }
+    if (typeof category === "string" && category.trim()) {
+      updates.category = category.trim();
+      updates.requested_category = category.trim();
+    }
+    if (typeof city === "string" || typeof location_city === "string") {
+      updates.city = (city ?? location_city ?? "").trim() || null;
+    }
+
+    const slug = String(existing.slug || communityId);
+    if (coverData || cover_image_url) {
+      updates.cover_image_url = await resolvePackImageUrl(
+        supabase,
+        coverData || cover_image_url,
+        slug,
+        "cover",
+        String(existing.cover_image_url || ""),
+      );
+    }
+    if (logoData || (typeof logo_image_url === "string" && logo_image_url)) {
+      updates.logo_image_url = await resolvePackImageUrl(
+        supabase,
+        logoData || logo_image_url || "",
+        slug,
+        "logo",
+        "",
+      );
+    } else if (logo_image_url === null) {
+      updates.logo_image_url = null;
+    }
+
+    if (rules !== undefined) {
+      const parsedRules = sanitizeExtraPackRules(rules);
+      if (parsedRules.error) {
+        res.status(400).json({ error: parsedRules.error });
+        return;
+      }
+      updates.rules = parsedRules.rules || [];
+    }
+
+    if (Object.keys(updates).length === 0) {
+      res.status(400).json({ error: "No pack changes were provided." });
+      return;
+    }
+
+    const { data: updated, error: updateError } = await supabase
+      .from("communities")
+      .update(updates)
+      .eq("id", communityId)
+      .select(FULL_SELECT)
+      .maybeSingle();
+
+    if (updateError || !updated) {
+      res.status(500).json({ error: updateError?.message || "Failed to update pack" });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      community: {
+        ...mapCommunity(updated as Record<string, unknown>),
+        can_edit: true,
+      },
+    });
+  } catch (err) {
+    console.error("[communities] Update error:", err);
+    res.status(500).json({ error: "Failed to update pack" });
   }
 });
 
@@ -719,8 +938,14 @@ router.get("/:slug", async (req: Request, res: Response): Promise<void> => {
       { joined },
     );
 
+    let canEdit = false;
+    const viewerId = await resolveRequestUserId(req);
+    if (viewerId) {
+      canEdit = await userCanEditCommunity(supabase, viewerId, communityRow);
+    }
+
     res.status(200).json({
-      community: mapped,
+      community: { ...mapped, can_edit: canEdit },
       joined,
       members,
       memberCount: liveCount,

@@ -41,16 +41,26 @@ function isHealthOrOptions(req: Request): boolean {
   );
 }
 
+function authSensitivePostPath(req: Request): string | null {
+  const original = (req.originalUrl || "").split("?")[0];
+  if (original.startsWith("/auth/")) {
+    return original.slice("/auth".length);
+  }
+  if ((req.baseUrl || "") === "/auth") {
+    return req.path || null;
+  }
+  return null;
+}
+
 function isAuthSensitivePost(req: Request): boolean {
   if (req.method !== "POST") {
     return false;
   }
-  const base = req.baseUrl || "";
-  if (base !== "/auth") {
-    return false;
-  }
-  return AUTH_SENSITIVE_POST_PATHS.has(req.path);
+  const path = authSensitivePostPath(req);
+  return path !== null && AUTH_SENSITIVE_POST_PATHS.has(path);
 }
+
+const RATE_LIMIT_UNAVAILABLE_ERROR = "Something went wrong. Please try again.";
 
 function sendRateLimitResponse(res: Response, result: ConsumeRateLimitResult): void {
   const retryAfterSeconds = Math.max(1, Math.ceil(result.retryAfterMs / 1000));
@@ -113,7 +123,7 @@ export function rateLimitMiddleware(req: Request, res: Response, next: NextFunct
 
         if (rpcFailed) {
           console.error("[rate-limit] auth limit RPC unavailable");
-          res.status(503).json({ error: "Rate limiting temporarily unavailable." });
+          res.status(503).json({ error: RATE_LIMIT_UNAVAILABLE_ERROR });
           return;
         }
 
@@ -135,7 +145,7 @@ export function rateLimitMiddleware(req: Request, res: Response, next: NextFunct
       if (verified) {
         const userResult = await consumeUserLimit(verified.sub);
         if (userResult === null) {
-          res.status(503).json({ error: "Rate limiting temporarily unavailable." });
+          res.status(503).json({ error: RATE_LIMIT_UNAVAILABLE_ERROR });
           return;
         }
         if (!userResult.allowed) {
@@ -148,7 +158,7 @@ export function rateLimitMiddleware(req: Request, res: Response, next: NextFunct
 
       const publicResult = await consumePublicIpLimit(clientIp);
       if (publicResult === null) {
-        res.status(503).json({ error: "Rate limiting temporarily unavailable." });
+        res.status(503).json({ error: RATE_LIMIT_UNAVAILABLE_ERROR });
         return;
       }
       if (!publicResult.allowed) {

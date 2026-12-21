@@ -231,7 +231,7 @@ describe('rateLimitMiddleware', () => {
       await vi.waitFor(() => {
         expect(res.status).toHaveBeenCalledWith(503)
         expect(res.json).toHaveBeenCalledWith({
-          error: 'Rate limiting temporarily unavailable.',
+          error: 'Something went wrong. Please try again.',
         })
         expect(next).not.toHaveBeenCalled()
         expect(error).toHaveBeenCalledWith('[rate-limit] auth limit RPC unavailable')
@@ -297,11 +297,34 @@ describe('rateLimitMiddleware', () => {
       })
     })
 
+    it('checks auth limits when middleware is mounted at app level', async () => {
+      const req = createMockReq({
+        method: 'POST',
+        baseUrl: '',
+        path: '/auth/login',
+        originalUrl: '/auth/login',
+        body: { email: 'user@example.com' },
+      })
+      const res = createMockRes()
+      const next = vi.fn()
+
+      vi.spyOn(authIdentity, 'getEmailFromAuthBody').mockReturnValue('user@example.com')
+
+      rateLimitMiddleware(req, res, next)
+
+      await vi.waitFor(() => {
+        expect(rateLimitStore.consumeAuthEmailLimit).toHaveBeenCalledWith('user@example.com')
+        expect(rateLimitStore.consumeAuthIpLimit).toHaveBeenCalledWith('127.0.0.1')
+        expect(next).toHaveBeenCalledTimes(1)
+      })
+    })
+
     it('does not treat non-auth base URL as auth-sensitive', async () => {
       const req = createMockReq({
         method: 'POST',
         baseUrl: '/api',
         path: '/signup',
+        originalUrl: '/api/signup',
       })
       const res = createMockRes()
       const next = vi.fn()
@@ -384,7 +407,7 @@ describe('rateLimitMiddleware', () => {
       await vi.waitFor(() => {
         expect(res.status).toHaveBeenCalledWith(503)
         expect(res.json).toHaveBeenCalledWith({
-          error: 'Rate limiting temporarily unavailable.',
+          error: 'Something went wrong. Please try again.',
         })
         expect(next).not.toHaveBeenCalled()
       })
@@ -439,7 +462,7 @@ describe('rateLimitMiddleware', () => {
       await vi.waitFor(() => {
         expect(res.status).toHaveBeenCalledWith(503)
         expect(res.json).toHaveBeenCalledWith({
-          error: 'Rate limiting temporarily unavailable.',
+          error: 'Something went wrong. Please try again.',
         })
         expect(next).not.toHaveBeenCalled()
       })

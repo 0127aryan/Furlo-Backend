@@ -4,7 +4,7 @@ import dotenv from "dotenv";
 import { broadcastNotification } from "../lib/feedBroadcast.js";
 import { sendPushForNotification } from "../lib/pushNotifications.js";
 import { resolveRequestUserId } from "../lib/requestAuth.js";
-import { getSupabaseAdmin } from "../lib/supabaseAdmin.js";
+import { createSupabaseAuthClient, getSupabaseAdmin } from "../lib/supabaseAdmin.js";
 
 dotenv.config();
 
@@ -157,7 +157,7 @@ async function resolveAuthenticatedUser(req: Request, res: Response, supabase: a
 
   const refreshToken = getCookie(req, "furlo_refresh");
   if (refreshToken) {
-    const { data, error: refreshError } = await supabase.auth.refreshSession({ refresh_token: refreshToken });
+    const { data, error: refreshError } = await createSupabaseAuthClient().auth.refreshSession({ refresh_token: refreshToken });
     if (!refreshError && data?.session) {
       res.cookie("furlo_session", data.session.access_token, {
         httpOnly: true,

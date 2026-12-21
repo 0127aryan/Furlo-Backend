@@ -497,6 +497,7 @@ router.post("/communities/:id/reject", async (req: Request, res: Response): Prom
         status: "rejected",
         is_approved: false,
         is_verified: false,
+        is_featured: false,
         rejection_reason: reason || "Did not meet pack creation guidelines.",
       })
       .eq("id", communityId)
@@ -577,7 +578,7 @@ router.post("/communities/:id/suspend", async (req: Request, res: Response): Pro
 
     const { data: comm, error } = await supabase
       .from("communities")
-      .update({ is_active: !suspended })
+      .update(suspended ? { is_active: false, is_featured: false } : { is_active: true })
       .eq("id", communityId)
       .select()
       .single();
@@ -611,6 +612,72 @@ router.post("/communities/:id/suspend", async (req: Request, res: Response): Pro
     res.status(200).json({ success: true, community: comm });
   } catch (err) {
     console.error("[admin] Suspend community error:", err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+/**
+ * POST /admin/communities/:id/feature
+ * Feature or unfeature a pack on Discover Packs. Only one pack can be featured.
+ */
+router.post("/communities/:id/feature", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const supabase = createClient(supabaseUrl!, supabaseServiceKey!);
+    const auth = await verifyAdminUser(req, res, supabase);
+    if (!auth.authorized) {
+      res.status(auth.status || 401).json({ error: auth.error });
+      return;
+    }
+
+    const communityId = String(req.params.id);
+    const featured = req.body?.featured === true;
+
+    const { data: existing, error: loadError } = await supabase
+      .from("communities")
+      .select("id, name, slug, status, is_approved, is_verified, is_active, is_featured")
+      .eq("id", communityId)
+      .maybeSingle();
+
+    if (loadError || !existing) {
+      res.status(404).json({ error: "Community not found" });
+      return;
+    }
+
+    if (featured) {
+      const approved =
+        existing.is_approved === true || existing.status === "approved" || existing.is_verified === true;
+      if (!approved || existing.is_active === false) {
+        res.status(400).json({ error: "Only approved, active packs can be featured." });
+        return;
+      }
+
+      const { error: clearError } = await supabase
+        .from("communities")
+        .update({ is_featured: false })
+        .eq("is_featured", true)
+        .neq("id", communityId);
+      if (clearError) {
+        res.status(500).json({ error: "Failed to update the featured pack" });
+        return;
+      }
+    }
+
+    const { data: comm, error } = await supabase
+      .from("communities")
+      .update({ is_featured: featured })
+      .eq("id", communityId)
+      .select()
+      .single();
+
+    if (error || !comm) {
+      res.status(500).json({ error: featured ? "Failed to feature community" : "Failed to unfeature community" });
+      return;
+    }
+
+    await emitPackStatus(comm);
+    res.status(200).json({ success: true, community: comm });
+  } catch (err) {
+    console.error("[admin] Feature community error:", err);
     res.status(500).json({ error: "Server error" });
   }
 });

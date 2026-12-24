@@ -18,6 +18,14 @@ const supabaseServiceKey =
 const PACK_CATEGORIES = ["local", "breed", "nutrition", "training"] as const;
 type PackCategory = (typeof PACK_CATEGORIES)[number];
 
+function normalizePackCategory(raw?: string): PackCategory {
+  const lower = (raw || "").trim().toLowerCase();
+  if (lower.includes("breed")) return "breed";
+  if (lower.includes("nutrition") || lower.includes("diet")) return "nutrition";
+  if (lower.includes("train")) return "training";
+  return "local";
+}
+
 const CORE_SELECT =
   "id, name, slug, description, cover_image_url, logo_image_url, member_count, is_active, created_at, status, is_approved, is_verified, is_featured";
 const FULL_SELECT =
@@ -510,9 +518,7 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    const packCategory = PACK_CATEGORIES.includes(category as PackCategory)
-      ? (category as PackCategory)
-      : "local";
+    const packCategory = normalizePackCategory(category);
 
     let activePetId = petId;
     if (!activePetId) {
@@ -566,12 +572,20 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
 
     const insertFull = {
       ...insertCore,
-      category: requestedCategory,
+      category: packCategory,
       requested_category: requestedCategory,
       city: packCity,
       created_by_pet_id: activePetId,
       logo_image_url: logoUrl || null,
       rules: parsedRules.rules || [],
+    };
+
+    const insertWithLogo = {
+      ...insertCore,
+      category: packCategory,
+      city: packCity,
+      created_by_pet_id: activePetId,
+      logo_image_url: logoUrl || null,
     };
 
     const insertBare = {
@@ -587,9 +601,15 @@ router.post(["/", "/create"], async (req: Request, res: Response): Promise<void>
       await supabase.from("communities").insert(insertFull).select().single()
     );
     if (created.error) {
+      console.warn("[communities] insertFull failed, retrying without optional columns:", created.error.message);
+      created = await supabase.from("communities").insert(insertWithLogo).select().single();
+    }
+    if (created.error) {
+      console.warn("[communities] insertWithLogo failed, retrying core insert:", created.error.message);
       created = await supabase.from("communities").insert(insertCore).select().single();
     }
     if (created.error) {
+      console.warn("[communities] insertCore failed, retrying bare insert:", created.error.message);
       created = await supabase.from("communities").insert(insertBare).select().single();
     }
 
@@ -670,7 +690,7 @@ router.patch("/:id", async (req: Request, res: Response): Promise<void> => {
       updates.description = description.trim().slice(0, 300);
     }
     if (typeof category === "string" && category.trim()) {
-      updates.category = category.trim();
+      updates.category = normalizePackCategory(category);
       updates.requested_category = category.trim();
     }
     if (typeof city === "string" || typeof location_city === "string") {

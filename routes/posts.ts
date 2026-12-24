@@ -553,8 +553,8 @@ router.get(
     try {
       const requestedLimit = Number(req.query.limit);
       const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
-        ? Math.min(Math.floor(requestedLimit), 20)
-        : 8;
+        ? Math.min(Math.floor(requestedLimit), 5)
+        : 5;
 
       const cacheKey = `trending-hashtags:${limit}`;
       const cached = getTtlCache<unknown[]>(cacheKey);
